@@ -1,4 +1,4 @@
-r"""Сервер Марка для телефона.
+﻿r"""Сервер Марка для телефона.
 
 ПК думает (Whisper + Qwen3), но действия выполняет телефон: сервер возвращает
 телефону JSON с названием действия, а приложение исполняет его через Android API.
@@ -556,7 +556,7 @@ def _execute_phone(name: str, arguments: dict, text: str) -> str:
 
 
 def handle_text(
-    text: str, asr_source: str = "TEXT"
+    text: str, asr_source: str = "TEXT", followup: bool = False
 ) -> tuple[str, str, bytes | None, dict | None]:
     text = strip_wake(text, cfg)
     if not text:
@@ -569,7 +569,7 @@ def handle_text(
     answer = ""
     route_label = "TEXT"
     failed_reason = ""
-    fast_action, fast_answer = fast_route(text)
+    fast_action, fast_answer = (None, None) if followup else fast_route(text)
     if fast_action:
         result = _execute_phone(fast_action["tool"], fast_action["arguments"], text)
         if any(word in result.lower() for word in ("не нашёл", "уточните", "отклонено", "не понял")):
@@ -586,7 +586,7 @@ def handle_text(
             answer = fast_answer or result
             route_label = "FAST"
             say(f"FAST: {fast_action['tool']} ({time.monotonic() - started:.2f} с)")
-    if not actions:
+    if not actions and not followup:
         # Голое название приложения без глагола.
         bare = resolve_phone_app(text, min_score=0.8, require_gap=True)
         if bare:
@@ -604,7 +604,7 @@ def handle_text(
                 answer = f"Открою {bare['label']} после разблокировки, сэр"
                 route_label = "FAST"
                 say(f"FAST bare: {bare['label']}")
-    if not actions:
+    if not actions and not followup:
         emb_action, emb_label, emb_score = encoder_route(text)
         if emb_action and _phone_allowed(emb_action["tool"], text):
             result = _execute_phone(emb_action["tool"], emb_action["arguments"], text)
@@ -643,8 +643,8 @@ def handle_text(
             phone_tools(),
             lambda name, arguments: _execute_phone(name, arguments, text),
         )
-        route_label = "QWEN"
-        say(f"QWEN: ({time.monotonic() - started:.2f} с)")
+        route_label = "FOLLOWUP" if followup else "QWEN"
+        say(f"{route_label}: ({time.monotonic() - started:.2f} с)")
     if not actions and route_label != "CLARIFY":
         textual = _textual_phone_tool(answer)
         if textual:
@@ -806,7 +806,10 @@ async def handler(websocket) -> None:
                 continue
             if kind == "text":
                 result = await asyncio.to_thread(
-                    handle_text, str(data.get("text", "")), "TEXT"
+                    handle_text,
+                    str(data.get("text", "")),
+                    "FOLLOWUP" if data.get("followup") else "TEXT",
+                    bool(data.get("followup")),
                 )
             elif kind == "end":
                 asr_text = str(data.get("asr_text") or "").strip()
@@ -819,6 +822,7 @@ async def handler(websocket) -> None:
                 "type": "answer",
                 "transcript": transcript,
                 "text": answer,
+                "awaiting_reply": bool(phone_action is None and "?" in answer),
             }
             if phone_action:
                 payload["action"] = phone_action

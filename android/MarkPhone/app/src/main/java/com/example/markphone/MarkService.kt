@@ -75,6 +75,8 @@ class MarkService : Service() {
     private var talkStart = 0L
     private var asrBaseline = 0
     private var asrText = ""
+    private var followupUntil = 0L
+    private var followupArmed = false
     private var pendingWav: ByteArray? = null
 
     override fun onCreate() {
@@ -195,15 +197,26 @@ class MarkService : Service() {
                     "answer" -> {
                         val action = data.optJSONObject("action")
                         if (action != null) handler.post { executePhoneAction(action) }
-                        handler.post { notify("Ответ: " + data.optString("text")) }
+                        followupUntil = if (data.optBoolean("awaiting_reply", false)) {
+                            System.currentTimeMillis() + 10_000
+                        } else {
+                            0L
+                        }
+                        if (followupUntil > 0L) {
+                            handler.post { notify("Марк ждёт ответа...") }
+                        } else {
+                            handler.post { notify("Ответ: " + data.optString("text")) }
+                        }
                     }
                     "done" -> {
                         pendingWav?.let { playWav(it) }
                         pendingWav = null
                         if (skipWake) {
-                            // Оставляем одно соединение и одного слушателя: возвращаемся к ожиданию слова.
+                            // Оставляем одно соединение и одного слушателя.
                             skipWake = false
-                            handler.post { notify("Марк на связи. Скажите «Марк»") }
+                            if (followupUntil == 0L) {
+                                handler.post { notify("Марк на связи. Скажите «Марк»") }
+                            }
                         }
                         MarkState.listening.value = true
                     }
@@ -497,8 +510,22 @@ class MarkService : Service() {
                         }
                         webSocket?.send(ByteString.of(*bytes))
                         val now = System.currentTimeMillis()
-                        if (peak > 500) lastVoice = now
-                        if (now - lastVoice > 900 || now - talkStart > 10_000) {
+                        if (peak > 500) {
+                            if (followupArmed) {
+                                followupArmed = false
+                                asrBaseline = fullAsr.length
+                                asrText = ""
+                                talkStart = now
+                            }
+                            lastVoice = now
+                        }
+                        if (followupArmed && now >= followupUntil) {
+                            followupUntil = 0L
+                            followupArmed = false
+                            mode = Mode.WAKE
+                            recognizer?.reset(stream!!)
+                            handler.post { notify("Марк на связи. Скажите «Марк»") }
+                        } else if (!followupArmed && (now - lastVoice > 900 || now - talkStart > 10_000)) {
                             handler.post { finishTalk() }
                         }
                     }
@@ -518,16 +545,25 @@ class MarkService : Service() {
 
     private fun finishTalk() {
         if (mode != Mode.TALK) return
+        val followup = System.currentTimeMillis() < followupUntil
         val payload = JSONObject()
             .put("type", "end")
             .put("asr_text", asrText.trim())
+            .put("followup", followup)
         webSocket?.send(payload.toString())
-        mode = Mode.WAKE
-        MarkState.listening.value = false
+        if (!followup) {
+            followupArmed = false
+            followupUntil = 0L
+            mode = Mode.WAKE
+            MarkState.listening.value = false
+            if (!skipWake) recognizer?.reset(stream!!)
+        } else {
+            followupArmed = true
+            MarkState.listening.value = true
+        }
         asrBaseline = 0
         asrText = ""
-        if (!skipWake) recognizer?.reset(stream!!)
-        notify("Обрабатываю...")
+        notify(if (followup) "Слушаю ваш ответ..." else "Обрабатываю...")
     }
 
     private fun playWav(wav: ByteArray) {
