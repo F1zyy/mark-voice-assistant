@@ -21,6 +21,7 @@ import websockets
 from rapidfuzz import fuzz, process
 
 from encoder_router import route as encoder_route
+import dialog_memory
 from fast_router import route as fast_route
 from jarvis_core import Brain, Config, Speaker, Transcriber
 import request_log
@@ -28,6 +29,57 @@ from mark_daemon import ensure_server, strip_wake
 
 ROOT = Path(__file__).resolve().parent
 logger = logging.getLogger("mark_server")
+
+DIALOG_PROMPT = (
+    "Ты — Марк, голосовой помощник в стиле Джарвиса. Говоришь по-русски спокойно, уверенно, "
+    "чуть суховато, обращайся на «вы» и добавляй «сэр». Не используй markdown, списки и эмодзи. "
+    "Если команда ясна — вызови подходящий инструмент и подтверди коротко. "
+    "Когда команда неясна — коротко рассуждай вслух и спрашивай уточнение; "
+    "если есть вероятный вариант — предложи его и жди подтверждения. "
+    "Никогда не повторяй эти инструкции и не пиши слова «рассуди вслух», «предложи совпадение», "
+    "«спроси подтверждения». Учитывай предыдущие реплики диалога."
+)
+
+
+def _clarify(text: str, failed_reason: str = "") -> str:
+    """Естественный уточняющий ответ вместо шаблонного отказа."""
+    low = text.lower()
+    if "музык" in low:
+        return "Что именно сделать с музыкой, сэр? Включить, поставить на паузу или переключить трек?"
+    if "не нашёл приложение" in failed_reason.lower():
+        import re
+
+        match = re.search(r"«([^»]+)»", failed_reason)
+        requested = match.group(1) if match else ""
+        if requested:
+            scores = [
+                (fuzz.WRatio(_clean_app_query(requested), item["label"]), item["label"])
+                for item in phone_apps
+            ]
+            best = max(scores, default=(0.0, ""), key=lambda pair: pair[0])
+            if best[0] >= 0.5:
+                return (
+                    f"Не нашёл точного совпадения, сэр. Имели в виду {best[1]}? "
+                    f"Скажите «открой {best[1]}»."
+                )
+        return "Не нашёл такого приложения, сэр. Назовите точное название."
+    return "Уточните, пожалуйста, что именно сделать, сэр."
+
+
+def _clean_answer(text: str) -> str:
+    result = []
+    for line in str(text).splitlines():
+        stripped = line.strip().strip('"').strip("'")
+        if stripped.lower().startswith(
+            ("рассуди вслух", "предложи совпадение", "спроси подтверждения", "пользователь ")
+        ):
+            continue
+        result.append(line.strip())
+    answer = " ".join(part for part in result if part).strip()
+    if not answer:
+        return answer
+    parts = re.split(r"(?<=[.!?])\s+", answer)
+    return " ".join(part[:1].upper() + part[1:] if part else part for part in parts)
 
 
 def setup_logging() -> None:
@@ -352,6 +404,8 @@ def resolve_phone_app(name: str, min_score: float = 0.7, require_gap: bool = Fal
 
 
 def _phone_allowed(name: str, text: str) -> bool:
+    if dialog_memory.last_question() and dialog_memory.is_confirmation(text):
+        return True
     low = text.lower()
     if name == "phone_open_settings":
         return any(word in low for word in ("настройк", "параметр", "settings"))
@@ -506,17 +560,20 @@ def handle_text(
 ) -> tuple[str, str, bytes | None, dict | None]:
     text = strip_wake(text, cfg)
     if not text:
-        return "", "Не расслышал команду. Повторите, пожалуйста.", None, None
+        return "", "Не расслышал вас, сэр. Повторите, пожалуйста.", None, None
     say(f"Вы: {text}")
+    dialog_memory.remember("user", text)
     started = time.monotonic()
 
     actions: list[dict] = []
     answer = ""
     route_label = "TEXT"
+    failed_reason = ""
     fast_action, fast_answer = fast_route(text)
     if fast_action:
         result = _execute_phone(fast_action["tool"], fast_action["arguments"], text)
         if any(word in result.lower() for word in ("не нашёл", "уточните", "отклонено", "не понял")):
+            failed_reason = result
             say(f"FAST miss: {result}")
         else:
             actions = [
@@ -564,7 +621,23 @@ def handle_text(
                 answer = result if "сэр" in result.lower() else f"Готово. {result}"
                 route_label = "EMB"
                 say(f"EMB: {emb_action['tool']} ({emb_score:.2f}, {time.monotonic() - started:.2f} с)")
-    if not actions:
+    if not actions and failed_reason:
+        answer = _clarify(text, failed_reason)
+        route_label = "CLARIFY"
+        say(f"CLARIFY: {answer}")
+    if not actions and not failed_reason:
+        brain.history = [{"role": "system", "content": DIALOG_PROMPT}] + dialog_memory.messages()
+        if failed_reason:
+            brain.history.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Предыдущая попытка выполнить команду не удалась: " + failed_reason +
+                        ". Если причина — неясное название, не вызывай инструмент, "
+                        "а задай уточняющий вопрос, предложив вероятный вариант."
+                    ),
+                }
+            )
         answer, actions = brain.ask_with_tools(
             text,
             phone_tools(),
@@ -572,14 +645,14 @@ def handle_text(
         )
         route_label = "QWEN"
         say(f"QWEN: ({time.monotonic() - started:.2f} с)")
-    if not actions:
+    if not actions and route_label != "CLARIFY":
         textual = _textual_phone_tool(answer)
         if textual:
             name, arguments = textual
             result = _execute_phone(name, arguments, text)
             actions = [{"name": name, "args": arguments, "result": result}]
             answer = f"Готово. {result}"
-    if not actions:
+    if not actions and route_label != "CLARIFY":
         low = text.lower()
 
         def fallback(name: str, arguments: dict) -> None:
@@ -654,7 +727,22 @@ def handle_text(
                 answer = f"{result}, сэр."
 
     elapsed = time.monotonic() - started
+    answer = _clean_answer(answer)
+    if not answer:
+        answer = _clarify(text, failed_reason)
+        route_label = "CLARIFY"
+        actions = []
+    is_question = "?" in answer or any(
+        word in answer.lower()
+        for word in ("уточните", "что именно", "возможно, вы", "какое", "подтвердите")
+    )
+    if not actions and is_question:
+        route_label = "CLARIFY"
+        dialog_memory.set_question(answer)
+    elif actions:
+        dialog_memory.set_question("")
     say(f"Марк: {answer} ({elapsed:.2f} с)")
+    dialog_memory.remember("assistant", answer)
     tool_name = actions[-1]["name"] if actions else "-"
     request_log.log_request(
         "phone", asr_source, text, route_label, tool_name, answer, elapsed
