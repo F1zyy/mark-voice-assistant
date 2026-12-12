@@ -69,4 +69,20 @@ def route(text: str) -> tuple[dict | None, str | None]:
                 f"Открою маршрут до {destination} после разблокировки, сэр",
             )
 
+    # «открой <название>» — почти всегда открытие приложения.
+    match = re.match(r"^(?:откройте|открой|запусти|открыть)\s+(.+)$", low)
+    if match:
+        requested = match.group(1).strip(" .,!?")
+        excluded = ("настройк", "параметр", "маршрут", "музык", "песн", "звук")
+        if requested and not any(word in requested for word in excluded):
+            return (
+                {"tool": "phone_open_app", "arguments": {"app": requested}},
+                None,
+            )
+
+    # Голое название приложения тоже считаем командой открыть.
+    clean = low.strip(" .,!?")
+    if clean and " " not in clean and re.search(r"[a-zа-яё]", clean):
+        return ({"tool": "phone_open_app", "arguments": {"app": clean}}, None)
+
     return None, None

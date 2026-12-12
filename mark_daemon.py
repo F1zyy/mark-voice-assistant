@@ -95,7 +95,9 @@ def ensure_server(cfg: Config) -> subprocess.Popen | None:
         "--port",
         "1234",
         "--ctx-size",
-        "8192",
+        "4096" if cfg.get("low_memory", False) else "8192",
+        "--parallel",
+        "1" if cfg.get("low_memory", False) else "4",
         "--n-gpu-layers",
         "99",
     ]

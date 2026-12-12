@@ -184,6 +184,24 @@ def phone_tools() -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "phone_calendar",
+                "description": "Показать события локального календаря: сегодня, завтра или ближайшее.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "when": {
+                            "type": "string",
+                            "enum": ["today", "tomorrow", "next"],
+                            "description": "today — сегодня, tomorrow — завтра, next — ближайшее событие",
+                        }
+                    },
+                    "required": ["when"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "phone_navigate",
                 "description": "Построить маршрут в Google Maps до адреса или места от текущего местоположения.",
                 "parameters": {
@@ -216,6 +234,7 @@ PHONE_TOOL_NAMES = {
     "phone_notify",
     "phone_navigate",
     "phone_music",
+    "phone_calendar",
 }
 
 APP_ALIASES = {
@@ -249,6 +268,8 @@ APP_ALIASES = {
     "галерею": "Галерея",
     "браул": "Brawl Stars",
     "браул старс": "Brawl Stars",
+    "брол старс": "Brawl Stars",
+    "бролстарс": "Brawl Stars",
     "к току": "YouTube",
     "тикток": "TikTok",
     "тик-ток": "TikTok",
@@ -359,6 +380,11 @@ def _phone_allowed(name: str, text: str) -> bool:
             word in low
             for word in ("музык", "песн", "трек", "плейлист", "play")
         )
+    if name == "phone_calendar":
+        return any(
+            word in low
+            for word in ("сегодня", "завтра", "календар", "планы", "событи", "встреч")
+        )
     return False
 
 
@@ -433,6 +459,15 @@ def _execute_phone(name: str, arguments: dict, text: str) -> str:
     if name == "phone_notify":
         text = str(arguments.get("text", ""))
         return f"Показываю уведомление: {text}" if text else "Пустое уведомление"
+    if name == "phone_calendar":
+        import calendar_events
+
+        when = str(arguments.get("when", "today"))
+        if when == "tomorrow":
+            return calendar_events.list_for(1)
+        if when == "next":
+            return calendar_events.next_event()
+        return calendar_events.list_for(0)
     if name == "phone_music":
         action = str(arguments.get("action", "play"))
         if action not in ("play", "pause", "stop", "next", "previous"):
@@ -494,6 +529,24 @@ def handle_text(
             answer = fast_answer or result
             route_label = "FAST"
             say(f"FAST: {fast_action['tool']} ({time.monotonic() - started:.2f} с)")
+    if not actions:
+        # Голое название приложения без глагола.
+        bare = resolve_phone_app(text, min_score=0.8, require_gap=True)
+        if bare:
+            result = _execute_phone(
+                "phone_open_app", {"app": bare["label"]}, f"открой {text}"
+            )
+            if result and "не нашёл" not in result.lower():
+                actions = [
+                    {
+                        "name": "phone_open_app",
+                        "args": {"app": bare["label"], "package": bare["package"]},
+                        "result": result,
+                    }
+                ]
+                answer = f"Открою {bare['label']} после разблокировки, сэр"
+                route_label = "FAST"
+                say(f"FAST bare: {bare['label']}")
     if not actions:
         emb_action, emb_label, emb_score = encoder_route(text)
         if emb_action and _phone_allowed(emb_action["tool"], text):

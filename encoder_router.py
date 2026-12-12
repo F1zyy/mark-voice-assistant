@@ -52,6 +52,17 @@ for phrase in ("покажи уведомление", "напиши уведом
 for phrase in ("пауза", "продолжи", "поставь на паузу"):
     TEMPLATES.append((phrase, {"tool": "phone_media", "arguments": {"action": "play_pause"}}))
 
+for phrase, when in (
+    ("что сегодня", "today"),
+    ("планы на сегодня", "today"),
+    ("календарь на сегодня", "today"),
+    ("что завтра", "tomorrow"),
+    ("планы на завтра", "tomorrow"),
+    ("ближайшее событие", "next"),
+    ("что дальше по плану", "next"),
+):
+    TEMPLATES.append((phrase, {"tool": "phone_calendar", "arguments": {"when": when}}))
+
 _embedder = None
 _prototypes: list[tuple[np.ndarray, dict]] = []
 

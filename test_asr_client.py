@@ -20,9 +20,9 @@ async def main() -> None:
                     apps.append({"label": label, "package": package})
         await ws.send(json.dumps({"type": "hello", "apps": apps}, ensure_ascii=False))
         for phrase in (
-            "сделай громче",
-            "включи фонарик",
-            "открой настройки",
+            "что сегодня",
+            "что завтра",
+            "ближайшее событие",
         ):
             await ws.send(
                 json.dumps({"type": "end", "asr_text": phrase}, ensure_ascii=False)
