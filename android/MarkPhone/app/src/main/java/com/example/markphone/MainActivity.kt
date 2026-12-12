@@ -76,7 +76,14 @@ class MainActivity : ComponentActivity() {
         }
         if (needed.isNotEmpty()) requestPermissions.launch(needed.toTypedArray())
 
-        if (intent.getBooleanExtra("auto_connect", false)) connect("192.168.31.35", 8765, "mark-2026")
+        if (intent.getBooleanExtra("auto_connect", false)) {
+            val prefs = getSharedPreferences("mark", MODE_PRIVATE)
+            connect(
+                intent.getStringExtra("host") ?: prefs.getString("host", "192.168.31.35")!!,
+                intent.getIntExtra("port", prefs.getInt("port", 8765)),
+                intent.getStringExtra("token") ?: prefs.getString("token", "mark-2026")!!,
+            )
+        }
 
         setContent {
             val listening by MarkState.listening.collectAsState()

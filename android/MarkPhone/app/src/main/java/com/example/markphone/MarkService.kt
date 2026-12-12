@@ -77,6 +77,7 @@ class MarkService : Service() {
     private var asrText = ""
     private var followupUntil = 0L
     private var followupArmed = false
+    private var reconnectScheduled = false
     private var pendingWav: ByteArray? = null
 
     override fun onCreate() {
@@ -168,6 +169,7 @@ class MarkService : Service() {
         val client = OkHttpClient()
         webSocket = client.newWebSocket(requestFor(url), object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                reconnectScheduled = false
                 sendHello(ws)
                 handler.post {
                     val now = System.currentTimeMillis()
@@ -223,19 +225,27 @@ class MarkService : Service() {
                 }
             }
 
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                scheduleReconnect("Соединение закрыто")
+            }
+
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                if (shuttingDown) return
-                handler.post {
-                    MarkState.listening.value = false
-                    notify("Ошибка связи: ${t.message}")
-                    try {
-                        startForegroundService(Intent(this@MarkService, MarkWakeService::class.java))
-                    } catch (_: Exception) {
-                    }
-                    stopSelf()
-                }
+                scheduleReconnect("Ошибка связи: ${t.message}")
             }
         })
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        if (shuttingDown || reconnectScheduled) return
+        reconnectScheduled = true
+        handler.post {
+            MarkState.listening.value = false
+            notify("$reason. Переподключаюсь...")
+            handler.postDelayed({
+                reconnectScheduled = false
+                if (!shuttingDown) connect(savedHost(), savedPort(), savedToken())
+            }, 3000)
+        }
     }
 
     private fun sendHello(ws: WebSocket) {
