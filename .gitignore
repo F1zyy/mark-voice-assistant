@@ -1,0 +1,39 @@
+# Виртуальное окружение и зависимости
+.venv/
+__pycache__/
+*.pyc
+
+# Модели и большие бинарники
+*.gguf
+*.onnx
+*.wav
+!android/MarkPhone/app/src/main/assets/
+!android/MarkPhone/app/src/main/assets/**
+llama/
+models/denoiser/
+models/sherpa-stream-ru2/
+models/voices/
+
+# Логи и личные данные
+*.log
+requests.log*
+config.json
+notes_index.json
+reminders.json
+app_index.json
+phone_apps.txt
+mark_daemon.log
+mark_server.log
+llama.log
+
+# Сборки Android
+android/MarkPhone/.gradle/
+android/MarkPhone/.idea/
+android/MarkPhone/build/
+android/MarkPhone/app/build/
+android/MarkPhone/local.properties
+*.apk
+
+# Прочее
+.DS_Store
+Thumbs.db
