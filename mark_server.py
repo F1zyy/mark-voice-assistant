@@ -20,15 +20,18 @@ import soundfile as sf
 import websockets
 from rapidfuzz import fuzz, process
 
+import encoder_router
 from encoder_router import route as encoder_route
 import dialog_memory
 from fast_router import route as fast_route
 from jarvis_core import Brain, Config, Speaker, Transcriber
 import request_log
+import router_learn
 from mark_daemon import ensure_server, strip_wake
 
 ROOT = Path(__file__).resolve().parent
 logger = logging.getLogger("mark_server")
+LEARN_ALLOWED: set[str] = set()
 
 DIALOG_PROMPT = (
     "Ты — Марк, голосовой помощник в стиле Джарвиса. Говоришь по-русски спокойно, уверенно, "
@@ -605,7 +608,35 @@ def handle_text(
                 route_label = "FAST"
                 say(f"FAST bare: {bare['label']}")
     if not actions and not followup:
+        learned_action, learned_answer = router_learn.route(text)
+        if learned_action and _phone_allowed(learned_action["tool"], text):
+            result = _execute_phone(learned_action["tool"], learned_action["arguments"], text)
+            if any(
+                word in result.lower()
+                for word in ("не нашёл", "уточните", "отклонено", "не понял")
+            ):
+                say(f"LEARNED miss: {result}")
+                router_learn.forget(text)
+                failed_reason = result
+            else:
+                actions = [
+                    {
+                        "name": learned_action["tool"],
+                        "args": learned_action["arguments"],
+                        "result": result,
+                    }
+                ]
+                answer = learned_answer or result
+                if "сэр" not in answer.lower():
+                    answer = f"{answer.rstrip(' .')}, сэр"
+                route_label = "LEARNED"
+                say(f"LEARNED: {learned_action['tool']} ({time.monotonic() - started:.2f} с)")
+    emb_best = 0.0
+    emb_second = 0.0
+    if not actions and not followup:
         emb_action, emb_label, emb_score = encoder_route(text)
+        emb_best = emb_score
+        emb_second = encoder_router.LAST_SECOND
         if emb_action and _phone_allowed(emb_action["tool"], text):
             result = _execute_phone(emb_action["tool"], emb_action["arguments"], text)
             if result and not any(
@@ -645,6 +676,21 @@ def handle_text(
         )
         route_label = "FOLLOWUP" if followup else "QWEN"
         say(f"{route_label}: ({time.monotonic() - started:.2f} с)")
+        if route_label == "QWEN" and actions:
+            last = actions[-1]
+            router_learn.learn_async(
+                brain,
+                text,
+                {"tool": last["name"], "arguments": last["args"]},
+                {
+                    "best": emb_best,
+                    "second": emb_second,
+                    "threshold": encoder_router.THRESHOLD,
+                    "failed_reason": failed_reason,
+                },
+                LEARN_ALLOWED,
+                say,
+            )
     if not actions and route_label != "CLARIFY":
         textual = _textual_phone_tool(answer)
         if textual:
@@ -842,12 +888,14 @@ async def serve_forever(host: str, port: int) -> None:
 
 
 def main() -> None:
-    global cfg, brain, speaker, transcriber
+    global cfg, brain, speaker, transcriber, LEARN_ALLOWED
     setup_logging()
     cfg = Config.load()
     APP_ALIASES.update(cfg.get("app_aliases", {}))
     say(f"=== Запуск сервера Марка (PID {__import__('os').getpid()}) ===")
     ensure_server(cfg)
+    LEARN_ALLOWED = {item["function"]["name"] for item in phone_tools()}
+    router_learn.configure(cfg, LEARN_ALLOWED, say)
     brain = Brain(cfg)
     speaker = Speaker(cfg)
     transcriber = Transcriber(cfg)

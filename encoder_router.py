@@ -65,6 +65,8 @@ for phrase, when in (
 
 _embedder = None
 _prototypes: list[tuple[np.ndarray, dict]] = []
+LAST_BEST = 0.0
+LAST_SECOND = 0.0
 
 
 def _get_embedder():
@@ -97,6 +99,9 @@ def _clean(text: str) -> str:
 
 def route(text: str) -> tuple[dict | None, str | None, float]:
     """Возвращает (action, метка, score) или (None, None, score)."""
+    global LAST_BEST, LAST_SECOND
+    LAST_BEST = 0.0
+    LAST_SECOND = 0.0
     if not _prototypes:
         build()
     vector = np.asarray(list(_get_embedder().embed([text]))[0], dtype="float32")
@@ -106,6 +111,8 @@ def route(text: str) -> tuple[dict | None, str | None, float]:
         return None, None, 0.0
     best_score, best_action = scores[0]
     second_score = scores[1][0] if len(scores) > 1 else 0.0
+    LAST_BEST = best_score
+    LAST_SECOND = second_score
     if best_score < THRESHOLD or best_score - second_score < MARGIN:
         return None, None, best_score
 

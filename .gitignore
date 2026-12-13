@@ -22,6 +22,7 @@ notes_index.json
 reminders.json
 app_index.json
 phone_apps.txt
+router_rules.json
 mark_daemon.log
 mark_server.log
 llama.log
