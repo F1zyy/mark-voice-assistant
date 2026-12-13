@@ -64,6 +64,7 @@ class MarkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val handler = Handler(Looper.getMainLooper())
     private var webSocket: WebSocket? = null
+    private var socketConnected = false
     private var recognizer: OnlineRecognizer? = null
     private var stream: OnlineStream? = null
     private var audioRecord: AudioRecord? = null
@@ -106,7 +107,20 @@ class MarkService : Service() {
             )
             ACTION_WAKE_TRIGGERED -> {
                 skipWake = true
-                connect(savedHost(), savedPort(), savedToken())
+                if (socketConnected && webSocket != null) {
+                    // Соединение уже живо: не пересоздаём WebSocket, иначе
+                    // старый onClosed запустит цикл переподключений.
+                    mode = Mode.TALK
+                    asrBaseline = 0
+                    asrText = ""
+                    lastVoice = System.currentTimeMillis()
+                    talkStart = lastVoice
+                    handler.post { notify("Слушаю... говорите") }
+                    MarkState.listening.value = true
+                    startAudioLoop()
+                } else {
+                    connect(savedHost(), savedPort(), savedToken())
+                }
             }
             ACTION_FLUSH_PENDING -> flushPending()
             ACTION_TALK -> if (mode == Mode.TALK) finishTalk() else if (mode == Mode.WAKE) startTalk()
@@ -161,6 +175,7 @@ class MarkService : Service() {
 
     private fun connect(host: String, port: Int, token: String) {
         saveConnection(host, port, token)
+        socketConnected = false
         webSocket?.cancel()
         recognizer = createRecognizer() ?: return
         stream = recognizer!!.createStream()
@@ -169,7 +184,9 @@ class MarkService : Service() {
         val client = OkHttpClient()
         webSocket = client.newWebSocket(requestFor(url), object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== webSocket) return
                 reconnectScheduled = false
+                socketConnected = true
                 sendHello(ws)
                 handler.post {
                     val now = System.currentTimeMillis()
@@ -190,10 +207,12 @@ class MarkService : Service() {
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                if (ws !== webSocket) return
                 pendingWav = bytes.toByteArray()
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== webSocket) return
                 val data = JSONObject(text)
                 when (data.optString("type")) {
                     "answer" -> {
@@ -226,10 +245,14 @@ class MarkService : Service() {
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (ws !== webSocket) return
+                socketConnected = false
                 scheduleReconnect("Соединение закрыто")
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (ws !== webSocket) return
+                socketConnected = false
                 scheduleReconnect("Ошибка связи: ${t.message}")
             }
         })
@@ -596,6 +619,7 @@ class MarkService : Service() {
         recordJob?.cancel()
         audioRecord?.release()
         recognizer?.release()
+        socketConnected = false
         webSocket?.cancel()
         super.onDestroy()
     }

@@ -89,9 +89,16 @@ class MainActivity : ComponentActivity() {
             val listening by MarkState.listening.collectAsState()
             val status by MarkState.status.collectAsState()
             var showSettings by remember { mutableStateOf(false) }
-            var host by remember { mutableStateOf("192.168.31.35") }
-            var port by remember { mutableStateOf("8765") }
-            var token by remember { mutableStateOf("mark-2026") }
+            val uiPrefs = this@MainActivity.getSharedPreferences("mark", MODE_PRIVATE)
+            var host by remember {
+                mutableStateOf(uiPrefs.getString("host", "192.168.31.35") ?: "192.168.31.35")
+            }
+            var port by remember {
+                mutableStateOf(uiPrefs.getInt("port", 8765).toString())
+            }
+            var token by remember {
+                mutableStateOf(uiPrefs.getString("token", "mark-2026") ?: "mark-2026")
+            }
             var growth by remember { mutableStateOf(0f) }
 
             LaunchedEffect(listening) {
