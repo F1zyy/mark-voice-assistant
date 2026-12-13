@@ -50,17 +50,22 @@ def _clarify(text: str, failed_reason: str = "") -> str:
     if "музык" in low:
         return "Что именно сделать с музыкой, сэр? Включить, поставить на паузу или переключить трек?"
     if "не нашёл приложение" in failed_reason.lower():
-        import re
-
         match = re.search(r"«([^»]+)»", failed_reason)
         requested = match.group(1) if match else ""
         if requested:
+            resolved = resolve_phone_app(requested, min_score=0.55, require_gap=True)
+            if resolved:
+                label = resolved["label"]
+                return (
+                    f"Не нашёл точного совпадения, сэр. Имели в виду {label}? "
+                    f"Скажите «открой {label}»."
+                )
             scores = [
                 (fuzz.WRatio(_clean_app_query(requested), item["label"]), item["label"])
                 for item in phone_apps
             ]
             best = max(scores, default=(0.0, ""), key=lambda pair: pair[0])
-            if best[0] >= 0.5:
+            if best[0] >= 0.7:
                 return (
                     f"Не нашёл точного совпадения, сэр. Имели в виду {best[1]}? "
                     f"Скажите «открой {best[1]}»."
@@ -325,6 +330,9 @@ APP_ALIASES = {
     "браул старс": "Brawl Stars",
     "брол старс": "Brawl Stars",
     "бролстарс": "Brawl Stars",
+    "бролстос": "Brawl Stars",
+    "бравлстас": "Brawl Stars",
+    "brawl stars": "Brawl Stars",
     "к току": "YouTube",
     "тикток": "TikTok",
     "тик-ток": "TikTok",
@@ -562,6 +570,9 @@ def handle_text(
     text: str, asr_source: str = "TEXT", followup: bool = False
 ) -> tuple[str, str, bytes | None, dict | None]:
     text = strip_wake(text, cfg)
+    if asr_source == "ASR-PHONE":
+        # Wake-word распознаватель иногда оставляет хвост «к» («Марк» -> «к»).
+        text = re.sub(r"^\s*к\b[\s,:\-]*", "", text, flags=re.I).strip()
     if not text:
         return "", "Не расслышал вас, сэр. Повторите, пожалуйста.", None, None
     say(f"Вы: {text}")
@@ -637,6 +648,15 @@ def handle_text(
         emb_action, emb_label, emb_score = encoder_route(text)
         emb_best = emb_score
         emb_second = encoder_router.LAST_SECOND
+        if re.search(
+            r"\b(откройте|открой|открыть|запустите|запусти|запустить)\b", text.lower()
+        ):
+            if emb_action and emb_action["tool"] not in (
+                "phone_open_app",
+                "phone_open_settings",
+            ):
+                say(f"EMB пропущен: глагол открытия, но инструмент {emb_action['tool']}")
+                emb_action = None
         if emb_action and _phone_allowed(emb_action["tool"], text):
             result = _execute_phone(emb_action["tool"], emb_action["arguments"], text)
             if result and not any(
