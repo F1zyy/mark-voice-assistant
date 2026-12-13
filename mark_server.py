@@ -888,7 +888,10 @@ async def handler(websocket) -> None:
                 "type": "answer",
                 "transcript": transcript,
                 "text": answer,
-                "awaiting_reply": bool(phone_action is None and "?" in answer),
+                "awaiting_reply": bool(
+                    phone_action is None
+                    and (route_label == "CLARIFY" or bool(dialog_memory.last_question()))
+                ),
             }
             if phone_action:
                 payload["action"] = phone_action

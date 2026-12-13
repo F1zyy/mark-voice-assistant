@@ -218,12 +218,23 @@ class MarkService : Service() {
                     "answer" -> {
                         val action = data.optJSONObject("action")
                         if (action != null) handler.post { executePhoneAction(action) }
-                        followupUntil = if (data.optBoolean("awaiting_reply", false)) {
-                            System.currentTimeMillis() + 10_000
-                        } else {
-                            0L
-                        }
-                        if (followupUntil > 0L) {
+                        val awaiting = data.optBoolean("awaiting_reply", false)
+                        followupUntil = if (awaiting) System.currentTimeMillis() + 10_000 else 0L
+                        if (awaiting) {
+                            // Ответ мог прийти после того, как finishTalk уже увёл
+                            // сервис в режим WAKE. Возвращаем прослушивание без wake word
+                            // на время окна ответа.
+                            if (mode != Mode.TALK) {
+                                mode = Mode.TALK
+                                stream?.let { recognizer?.reset(it) }
+                                asrBaseline = 0
+                                asrText = ""
+                                lastVoice = System.currentTimeMillis()
+                                talkStart = lastVoice
+                                MarkState.listening.value = true
+                                startAudioLoop()
+                            }
+                            followupArmed = true
                             handler.post { notify("Марк ждёт ответа...") }
                         } else {
                             handler.post { notify("Ответ: " + data.optString("text")) }
