@@ -7,4 +7,4 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
-start "" ".venv\Scripts\python.exe" "mark_server.py"
+start "" ".venv\Scripts\python.exe" -m mark phone

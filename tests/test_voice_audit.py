@@ -12,9 +12,9 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import jarvis_core as core
-import mark_daemon as daemon
-import voice_input as voice
+from mark import core as core
+from mark.desktop import daemon as daemon
+from mark.audio import capture as voice
 
 
 def frame(value=0.0):
@@ -228,8 +228,8 @@ def test_model_cannot_run_desktop_mutation(listener, monkeypatch):
 
 
 def test_desktop_startup_failure_terminates_only_owned_model(monkeypatch):
-    import desktop_instance
-    monkeypatch.setattr(daemon.sys, "argv", ["mark_daemon.py"])
+    from mark.desktop import instance as desktop_instance
+    monkeypatch.setattr(daemon.sys, "argv", ["mark.desktop.daemon.py"])
     monkeypatch.setattr(daemon.Config, "load", lambda: dict(core.DEFAULT_CONFIG))
     monkeypatch.setattr(daemon, "setup_logging", lambda *_: None)
     monkeypatch.setattr(daemon, "stop_event", threading.Event())

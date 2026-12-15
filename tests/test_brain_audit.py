@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 import pytest
 import requests
 
-import dialog_memory
-from jarvis_core import Brain, Config, DEFAULT_CONFIG
+from mark import dialog as dialog_memory
+from mark.core import Brain, Config, DEFAULT_CONFIG
 
 
 TOOLS = [
@@ -79,7 +79,7 @@ def test_independent_websocket_contexts_and_worker_threads():
 
 def test_confirmation_is_exact_and_expires():
     dialog_memory.start_session()
-    with patch("dialog_memory.time.monotonic", side_effect=[2, 11.99, 12]):
+    with patch("mark.dialog.time.monotonic", side_effect=[2, 11.99, 12]):
         dialog_memory.set_question("Точно?")
         assert dialog_memory.last_question()
         assert not dialog_memory.last_question()

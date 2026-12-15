@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-import notes
+from mark.data import notes as notes
 
 
 @pytest.fixture
@@ -93,7 +93,7 @@ def test_cosine_normalization_threshold_and_zero_vectors(offline):
 
 def test_cache_is_invalidated_on_external_replacement_and_removal(offline, monkeypatch):
     folder, _ = offline
-    path = folder.parent / "notes_index.json"
+    path = folder.parent / ".mark-data" / "notes_index.json"
     notes.save_index([{"file": "one", "text": "текст", "vector": [1, 0]}])
     reader = Mock(wraps=notes._read_index)
     monkeypatch.setattr(notes, "_read_index", reader)

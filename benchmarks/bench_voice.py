@@ -27,8 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def benchmark():
     sys.modules.setdefault("sounddevice", SimpleNamespace())
-    import mark_daemon as daemon
-    from jarvis_core import DEFAULT_CONFIG
+    if (Path(__file__).resolve().parents[1] / "mark").is_dir():
+        from mark.desktop import daemon
+        from mark.core import DEFAULT_CONFIG
+    else:
+        import mark_daemon as daemon  # baseline checkout
+        from jarvis_core import DEFAULT_CONFIG
 
     rng = np.random.default_rng(42)
     pcm = rng.integers(-32768, 32768, size=48000, dtype=np.int16).astype("float32") / 32768

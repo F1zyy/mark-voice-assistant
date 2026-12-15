@@ -10,10 +10,10 @@ from unittest.mock import Mock, call
 
 import pytest
 
-import brain_launcher
-import desktop_apps
-import desktop_instance
-import skills
+from mark import model_server as brain_launcher
+from mark.desktop import apps as desktop_apps
+from mark.desktop import instance as desktop_instance
+from mark.desktop import skills as skills
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -168,7 +168,7 @@ def test_desktop_stop_signals_only_the_local_daemon(monkeypatch):
 def test_reminders_keep_corrupt_rows_and_only_pop_due(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
-    import reminders
+    from mark.data import reminders as reminders
 
     path = tmp_path / "reminders.json"
     monkeypatch.setattr(reminders, "DATA", path)
@@ -187,7 +187,7 @@ def test_reminders_keep_corrupt_rows_and_only_pop_due(tmp_path, monkeypatch):
 
 
 def test_reminders_validate_time_and_cancel_without_deleting_duplicates(tmp_path, monkeypatch):
-    import reminders
+    from mark.data import reminders as reminders
 
     path = tmp_path / "reminders.json"
     monkeypatch.setattr(reminders, "DATA", path)

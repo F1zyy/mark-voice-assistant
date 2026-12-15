@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-import dialog_memory
-import mark_server as server
+from mark import dialog as dialog_memory
+from mark.phone import server as server
 
 TOKEN = "in-memory-test-value-only-long-enough"
 _REAL_LOG_REQUEST = server.request_log.log_request

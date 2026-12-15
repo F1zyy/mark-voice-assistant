@@ -7,4 +7,4 @@ if not exist ".venv\Scripts\pythonw.exe" (
   pause
   exit /b 1
 )
-start "" ".venv\Scripts\pythonw.exe" "mark_daemon.py"
+start "" ".venv\Scripts\pythonw.exe" -m mark desktop

@@ -1,6 +1,7 @@
 # Документация Марка
 
 - [Установка и первый запуск](SETUP.md)
+- [Карта папок и команды](PROJECT_LAYOUT.md)
 - [Архитектура](ARCHITECTURE.md)
 - [Настройки](CONFIGURATION.md) и [частное подключение](REMOTE_ACCESS.md)
 - [Команды, маршрутизация и уточнения](ROUTING_AND_LEARNING.md)

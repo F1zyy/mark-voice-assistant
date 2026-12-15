@@ -47,3 +47,6 @@ models/**/*.part
 mark_server.log.*
 mark_daemon.log.*
 mark.log.*
+
+# Local runtime data / diagnostic audio
+.mark-data/

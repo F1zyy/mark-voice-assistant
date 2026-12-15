@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import download_models as models
-import manual_probe as probe
+from tools.setup import download_models as models
+from tools.diagnostics import probe as probe
 
 
 def test_manual_diagnostics_are_import_safe_without_site_packages():
@@ -21,7 +21,8 @@ def test_manual_diagnostics_are_import_safe_without_site_packages():
         [
             sys.executable, "-I", "-B", "-S", "-c",
             "import importlib, pathlib, sys; sys.path.insert(0, str(pathlib.Path.cwd())); "
-            "[importlib.import_module(file.stem) for file in pathlib.Path.cwd().glob('test_*.py')]",
+            "[importlib.import_module('tools.diagnostics.' + file.stem) "
+            "for file in pathlib.Path('tools/diagnostics').glob('*.py') if not file.name.startswith('_')]",
         ],
         cwd=root, capture_output=True, timeout=15,
     )
@@ -30,7 +31,7 @@ def test_manual_diagnostics_are_import_safe_without_site_packages():
 
 
 def test_live_probe_requires_explicit_opt_in(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["test_server_client.py"])
+    monkeypatch.setattr(sys, "argv", ["tools.diagnostics.server_client.py"])
     with pytest.raises(SystemExit) as exc:
         probe.run(probe.text_messages("тест"))
     assert exc.value.code == 2
@@ -120,7 +121,7 @@ def test_bundled_wake_models_match_the_pinned_release_and_install_offline(tmp_pa
 def test_check_only_reports_all_missing_files_without_writes(tmp_path, monkeypatch):
     monkeypatch.setattr(models, "ROOT", tmp_path)
     monkeypatch.setattr(models.requests, "get", lambda *a, **k: pytest.fail("unexpected download"))
-    monkeypatch.setattr(sys, "argv", ["download_models.py", "--check"])
+    monkeypatch.setattr(sys, "argv", ["tools.setup.download_models.py", "--check"])
     with pytest.raises(SystemExit) as exc:
         models.main()
     assert all(name in str(exc.value) for name in models.FILES)
