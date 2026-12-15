@@ -10,23 +10,19 @@ r"""Марк — постоянно работающий голосовой по
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
-from collections import deque
 import queue
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 
 import numpy as np
-import sounddevice as sd
 
-from audio_utils import NoiseSuppressor, StreamingVAD, denoise_gtcrn, trim_speech
+from voice_input import BLOCK, RATE, Listener, WakeStream, read_audio, wake_pattern
 from skills import TOOLS, execute_tool, parse_intent
 import request_log
 
@@ -67,8 +63,8 @@ def server_alive(cfg: Config) -> bool:
     import requests
 
     try:
-        requests.get(cfg["lm_studio_url"].rstrip("/") + "/models", timeout=1)
-        return True
+        response = requests.get(cfg["lm_studio_url"].rstrip("/") + "/models", timeout=1)
+        return response.status_code == 200
     except Exception:
         return False
 
@@ -78,177 +74,32 @@ def ensure_server(cfg: Config) -> subprocess.Popen | None:
     if server_alive(cfg):
         return None
 
-    exe = ROOT / "llama" / "llama-server.exe"
-    model = ROOT / "models" / "Qwen3-4B-Q4_K_M.gguf"
-    if not exe.exists() or not model.exists():
+    from brain_launcher import EXE, MODEL, command
+
+    if not EXE.is_file() or not MODEL.is_file():
         say("ОШИБКА: не найден llama-server.exe или модель Qwen3-4B")
         return None
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    log_file = open(ROOT / "llama.log", "ab")
-    args = [
-        str(exe),
-        "-m",
-        str(model),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "1234",
-        "--ctx-size",
-        "4096" if cfg.get("low_memory", False) else "8192",
-        "--parallel",
-        "1" if cfg.get("low_memory", False) else "4",
-        "--n-gpu-layers",
-        "99",
-    ]
     say("Запускаю локальный сервер модели...")
-    proc = subprocess.Popen(
-        args,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        creationflags=flags,
-        cwd=str(ROOT),
-    )
+    with open(ROOT / "llama.log", "ab") as log_file:
+        proc = subprocess.Popen(
+            command(cfg),
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            cwd=str(ROOT),
+        )
     for _ in range(80):
         if server_alive(cfg):
             say("Сервер модели готов.")
             return proc
-        time.sleep(0.5)
+        if proc.poll() is not None:
+            say("Процесс сервера завершился. Проверьте llama.log.")
+            return None
+        if stop_event.wait(0.5):
+            return proc
     say("ОШИБКА: сервер модели не поднялся за 40 секунд. Смотрите llama.log")
     return proc
-
-
-class WakeStream:
-    """Потоковое распознавание только для поиска слова «Марк»."""
-
-    def __init__(self, cfg: Config):
-        import sherpa_onnx
-
-        base = ROOT / cfg.get("wake_model", "models/sherpa-stream-ru2")
-        self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-            tokens=str(base / "tokens.txt"),
-            encoder=str(base / "encoder.int8.onnx"),
-            decoder=str(base / "decoder.onnx"),
-            joiner=str(base / "joiner.int8.onnx"),
-            bpe_vocab=str(base / "bpe.model"),
-            modeling_unit="bpe",
-            num_threads=2,
-            sample_rate=16000,
-            decoding_method="greedy_search",
-        )
-        self.stream = self.recognizer.create_stream()
-
-    def feed(self, samples: np.ndarray) -> str:
-        self.stream.accept_waveform(16000, samples.astype("float32").tolist())
-        while self.recognizer.is_ready(self.stream):
-            self.recognizer.decode_stream(self.stream)
-        return self.recognizer.get_result(self.stream)
-
-    def reset(self) -> None:
-        self.stream = self.recognizer.create_stream()
-
-
-def play_ack() -> None:
-    """Короткий звук подтверждения, чтобы было видно, что Марк услышал."""
-    import sounddevice as sd
-
-    t = np.arange(1600) / 16000
-    tone = (0.12 * np.sin(2 * np.pi * 880 * t) * np.exp(-t * 30)).astype("float32")
-    try:
-        sd.play(tone, 16000)
-        sd.wait()
-    except Exception as exc:
-        say(f"Не удалось воспроизвести подтверждение: {exc}")
-
-
-class Listener:
-    def __init__(self, cfg: Config, wake: WakeStream):
-        self.cfg = cfg
-        self.wake = wake
-        self.queue: queue.Queue[np.ndarray] = queue.Queue()
-        self.paused = False
-        self.busy = False
-        self.capture: list[np.ndarray] | None = None
-        self.capture_start = 0.0
-        self.last_voice = 0.0
-        self.wake_time = 0.0
-        self.history: deque = deque(maxlen=8)  # ~0.8 с до слова-триггера
-        self.block = 1600  # 0.1 с при 16 кГц
-        self.vad = StreamingVAD(float(cfg.get("vad_threshold", 0.5)))
-        level = cfg.get("denoise_level", "light")
-        self.denoise = (
-            NoiseSuppressor(level=level) if cfg.get("denoise_enabled", True) and level != "off" else None
-        )
-        self.denoise_mode = cfg.get("denoise_mode", "auto")
-
-    def callback(self, indata, frames, time_info, status) -> None:
-        if status:
-            say(f"Предупреждение микрофона: {status}")
-        if self.paused or self.busy:
-            return  # микрофон «выключен», пока Марк отвечает
-
-        samples = indata[:, 0].astype("float32")
-        level = float(np.max(np.abs(samples))) if samples.size else 0.0
-        now = time.monotonic()
-
-        if self.capture is None:
-            self.history.append(samples.copy())
-            text = self.wake.feed(samples).lower()
-            if self.cfg["wake_word"].lower() in text:
-                self.capture = list(self.history)
-                self.capture.append(samples.copy())
-                self.capture_start = now
-                self.wake_time = now
-                self.last_voice = 0.0  # таймер тишины начнётся только с первой речи
-                self.wake.reset()
-                say("Слово-триггер услышано, записываю команду...")
-                if self.cfg.get("ack_sound", True):
-                    threading.Thread(target=play_ack, daemon=True).start()
-            return
-
-        self.capture.append(samples.copy())
-        speech = self.vad.is_speech(samples)
-        if speech or level > self.cfg["wake_threshold"] * 2:
-            self.last_voice = now
-        too_long = now - self.capture_start > self.cfg["wake_max_seconds"]
-        silent = (
-            now - self.last_voice > self.cfg["wake_silence"] if self.last_voice else False
-        )
-        # Если речь так и не началась — не ждём вечно.
-        waiting_too_long = self.last_voice == 0.0 and now - self.capture_start > 4.0
-        if silent or too_long or waiting_too_long:
-            audio = np.concatenate(self.capture, axis=0)
-            original_length = len(audio)
-            if self.cfg.get("vad_trim", False):
-                audio = trim_speech(audio, 16000, pad_ms=500)
-            if self.denoise_mode in ("auto", "gtcrn"):
-                cleaned = denoise_gtcrn(audio, 16000)
-                if cleaned is not None:
-                    audio = cleaned
-            elif self.denoise is not None:
-                self.denoise.update_noise(audio)
-                audio = self.denoise.process(audio)
-            if len(audio) != original_length:
-                say(
-                    f"Обработка звука: {original_length / 16000:.1f} с -> "
-                    f"{len(audio) / 16000:.1f} с ({self.denoise_mode})"
-                )
-            self.capture = None
-            self.busy = True  # микрофон выключен, пока Марк отвечает
-            self.wake.reset()
-            self.history.clear()
-            self.queue.put(audio)
-
-    def start(self) -> sd.InputStream:
-        stream = sd.InputStream(
-            samplerate=16000,
-            channels=1,
-            dtype="float32",
-            blocksize=self.block,
-            callback=self.callback,
-        )
-        stream.start()
-        return stream
 
 
 def strip_wake(text: str, cfg: Config) -> str:
@@ -259,55 +110,35 @@ def strip_wake(text: str, cfg: Config) -> str:
 
 def _run_action(cfg: Config, name: str, arguments: dict) -> dict:
     result = execute_tool(name, arguments, cfg, dry_run=DRY_RUN)
-    say(f"Действие: {name}({arguments}) -> {result}")
+    say(f"Действие: {name}")
     return {"name": name, "args": arguments, "result": result}
 
 
-def _action_allowed(name: str, text: str) -> bool:
-    """Не выполнять действие, если во фразе нет подтверждающих слов."""
-    low = text.lower()
+def _read_action_allowed(name: str, text: str) -> bool:
+    # LLM can interpret read-only queries, never synthesize mutations.
     required = {
-        "lock_screen": ("блокир", "экран"),
-        "screenshot": ("скриншот", "снимок"),
-        "set_volume": ("тиш", "громч", "звук", "выключ", "включ"),
-        "media_control": ("пауз", "пауза", "продолж", "следующ", "предыдущ", "песн", "трек", "стоп"),
-        "open_app": ("откр", "запуст"),
-        "close_app": ("закр", "выключ"),
-        "minimize_app": ("сверни", "свернуть", "минимизируй"),
-        "set_app_volume": ("тиш", "громч", "звук", "громкост"),
-        "open_path": ("папк", "файл", "откр"),
-        "refresh_apps": ("обнов", "список"),
-        "search_notes": ("найди", "писал", "заметк", "вспомни", "что я"),
-        "get_note": ("заметк", "открой"),
-        "recent_notes": ("заметк", "последн"),
-        "add_note": ("добавь", "запиши", "сохрани"),
-        "refresh_notes": ("обнов", "заметк"),
-        "read_clipboard": ("буфер", "прочитай"),
-        "write_clipboard": ("буфер", "скопируй"),
-        "type_text": ("напечатай", "введи", "печатай"),
-        "system_info": ("время", "дата", "память", "процессор", "загруз", "сколько"),
-        "search_web": ("найди", "поиск", "интернете", "гугл", "google"),
-        "add_reminder": ("напомни", "таймер", "будильник"),
-        "list_reminders": ("напоминани", "список"),
-        "cancel_reminder": ("отмени", "удали"),
+        "search_notes": r"\b(?:заметк\w*|писал\w*)\b",
+        "get_note": r"\bзаметк\w*\b",
+        "recent_notes": r"\bзаметк\w*\b",
+        "system_info": r"\b(?:время|дата|память|процессор|загрузка|часов)\b",
+        "list_reminders": r"\bнапоминани\w*\b",
     }
-    words = required.get(name)
-    if words is None:
-        return True
-    for token in re.findall(r"[a-zа-яё]+", low):
-        for word in words:
-            if word in token or token in word:
-                return True
-    try:
-        from rapidfuzz import fuzz
+    return name in required and bool(re.search(required[name], text, re.I))
 
-        for token in re.findall(r"[a-zа-яё]+", low):
-            for word in words:
-                if fuzz.WRatio(token, word) >= 72:
-                    return True
-    except ImportError:
-        pass
-    return False
+
+def announce(speaker: Speaker, text: str) -> None:
+    """Пока звучат напоминания, проба голоса или ответ, не слушать самого себя."""
+    with ANNOUNCE_LOCK:
+        mic = listener
+        if mic is not None:
+            mic.set_speaking(True)
+        try:
+            speaker.speak(text)
+        except Exception as exc:
+            say(f"Ошибка озвучки: {exc}")
+        finally:
+            if mic is not None:
+                mic.set_speaking(False)
 
 
 class ReminderScheduler:
@@ -324,168 +155,113 @@ class ReminderScheduler:
             try:
                 for item in reminders.pop_due():
                     say(f"Напоминание: {item['text']}")
-                    with ANNOUNCE_LOCK:
-                        self.speaker.speak(f"Напоминание: {item['text']}")
+                    announce(self.speaker, f"Напоминание: {item['text']}")
             except Exception as exc:
                 say(f"Ошибка напоминаний: {exc}")
             stop_event.wait(1)
 
 
 class SpeechQueue:
-    """Очередь предложений: озвучиваем, не блокируя чтение потока ответа."""
+    """Один ленивый работник на ответ; drain завершает его и ждёт звук."""
 
     def __init__(self, speaker: Speaker):
         self.speaker = speaker
-        self.queue: queue.Queue[str] = queue.Queue()
-        self.worker = threading.Thread(target=self._run, daemon=True)
-        self.worker.start()
+        self.queue: queue.Queue[str | None] = queue.Queue(maxsize=8)
+        self.worker: threading.Thread | None = None
 
     def _run(self) -> None:
-        while True:
-            text = self.queue.get()
-            try:
-                with ANNOUNCE_LOCK:
-                    self.speaker.speak(text)
-            except Exception as exc:
-                say(f"Ошибка озвучки: {exc}")
-            finally:
-                self.queue.task_done()
+        while (text := self.queue.get()) is not None:
+            announce(self.speaker, text)
 
     def put(self, text: str) -> None:
+        if self.worker is None:
+            self.worker = threading.Thread(target=self._run, name="mark-speech", daemon=True)
+            self.worker.start()
         self.queue.put(text)
 
     def drain(self) -> None:
-        self.queue.join()
+        if self.worker is not None:
+            self.queue.put(None)
+            self.worker.join()
+            self.worker = None
 
 
-def _textual_tool(answer: str) -> tuple[str, dict] | None:
-    """Qwen3 иногда пишет вызов инструмента текстом вместо tool_calls."""
-    match = re.match(r"^\s*([a-z_]+)\s*(\{.*\})\s*$", answer, re.S)
-    if not match:
-        return None
-    name, raw = match.group(1), match.group(2)
-    if name not in {tool["function"]["name"] for tool in TOOLS}:
-        return None
-    try:
-        return name, json.loads(raw)
-    except json.JSONDecodeError:
-        return name, {}
-
-
-def handle_text(cfg: Config, brain: Brain, speaker: Speaker, text: str) -> None:
+def handle_text(cfg: Config, brain: Brain | None, speaker: Speaker, text: str) -> None:
     text = strip_wake(text, cfg)
     if not text:
         say("Команда не распознана")
         return
-    say(f"Вы: {text}")
     started = time.monotonic()
+    skills_enabled = cfg.get("skills_enabled", True)
+    intent = parse_intent(text, cfg) if skills_enabled else None
+    actions = []
+    route_label = "QWEN"
+    spoken = False
 
     def executor(name: str, arguments: dict) -> str:
-        if not _action_allowed(name, text):
-            say(f"Отклонено: {name} — во фразе нет подтверждающих слов")
+        if not _read_action_allowed(name, text):
             return "Отклонено: действие не подтверждено фразой"
         return _run_action(cfg, name, arguments)["result"]
 
-    spoken = {"count": 0}
-    tts = SpeechQueue(speaker) if cfg.get("stream_answers", True) else None
-
-    def on_sentence(sentence: str) -> None:
-        if sentence.strip():
-            spoken["count"] += 1
-            if spoken["count"] == 1:
-                say(f"Тайминг: текст → первый звук = {time.monotonic() - started:.2f} с")
-            if tts is not None:
-                tts.put(sentence.strip())
-
-    actions: list[dict] = []
-    if cfg.get("skills_enabled", True):
-        if tts is not None:
-            answer, actions = brain.ask_stream_with_tools(text, TOOLS, executor, on_sentence)
-        else:
-            answer, actions = brain.ask_with_tools(text, TOOLS, executor)
-        if not actions:
-            textual = _textual_tool(answer)
-            if textual:
-                name, arguments = textual
-                if not _action_allowed(name, text):
-                    answer = "Не уверен, что вы хотели именно это. Уточните, пожалуйста."
-                else:
-                    result = _run_action(cfg, name, arguments)["result"]
-                    actions = [{"name": name, "args": arguments, "result": result}]
-                    if name == "search_notes":
-                        first = result.split("\n\n")[0]
-                        answer = f"Нашёл в заметках. {first[:300]}"
-                    elif name == "add_note":
-                        answer = "Добавил в заметки."
-                    elif name == "recent_notes":
-                        answer = f"Последние заметки: {result[:300]}"
-                    else:
-                        try:
-                            answer = brain.ask(
-                                f"Результат инструмента {name}: {result}. Ответь кратко по-русски."
-                            )
-                        except Exception:
-                            answer = result
-        if not actions:
-            # Запасной вариант: простые слова вместо вызова инструмента.
-            intent = parse_intent(text, cfg)
-            if intent:
-                name, arguments = intent
-                if _action_allowed(name, text):
-                    actions = [_run_action(cfg, name, arguments)]
-                    answer = f"Готово. {actions[0]['result']}"
-        if not actions and any(
-            phrase in answer.lower()
-            for phrase in ("не стандартная команда", "неправильная команда", "не знаю команду")
-        ):
-            answer = "Не расслышал команду. Повторите, пожалуйста."
-        if actions:
-            last = actions[-1]
-            result = str(last.get("result", ""))
-            app = str((last.get("args") or {}).get("app", ""))
-            if "не нашёл приложение" in result.lower():
-                answer = (
-                    f"Не могу открыть {app} — не нашёл его в списке. "
-                    "Возможно, приложение не установлено. Скажите «обнови список приложений»."
-                )
-            elif "не нашёл файл" in result.lower():
-                answer = "Не нашёл такой файл или папку. Уточните название."
-            elif answer.strip().lower() in ("готово.", "готово", "ок", "ok", ""):
-                answer = f"{result}. Что ещё?"
+    if intent:
+        # The local parser determines both operation and arguments, not the model.
+        name, arguments = intent
+        action = _run_action(cfg, name, arguments)
+        actions = [action]
+        answer = action["result"]
+        route_label = "FAST"
     else:
-        answer = brain.ask(text)
+        tts = SpeechQueue(speaker) if not DRY_RUN and cfg.get("stream_answers", True) else None
 
-    if tts is not None:
-        tts.drain()
-    say(f"Марк: {answer}")
+        def on_sentence(sentence: str) -> None:
+            nonlocal spoken
+            if tts is None or not sentence.strip():
+                return
+            if not spoken:
+                say(f"Тайминг: текст → первое предложение = {time.monotonic() - started:.2f} с")
+            spoken = True
+            tts.put(sentence.strip())
+
+        try:
+            if brain is None:
+                raise RuntimeError("model not started")
+            tools = [
+                tool for tool in TOOLS
+                if skills_enabled and _read_action_allowed(tool["function"]["name"], text)
+            ]
+            if tts is not None:
+                answer, actions = brain.ask_stream_with_tools(text, tools, executor, on_sentence)
+            else:
+                answer, actions = brain.ask_with_tools(text, tools, executor)
+        except RuntimeError as exc:
+            say(f"Ошибка модели: {type(exc).__name__}")
+            answer = "Не удалось получить ответ от модели, сэр."
+            route_label = "ERROR"
+        finally:
+            if tts is not None:
+                tts.drain()
+
     request_log.log_request(
-        "pc",
-        "WHISPER",
-        text,
-        "QWEN",
-        actions[-1]["name"] if actions else "-",
-        answer,
-        time.monotonic() - started,
+        "pc", "WHISPER", text, route_label, actions[-1]["name"] if actions else "-",
+        answer, time.monotonic() - started,
     )
-    if spoken["count"] == 0 and answer:
-        speaker.speak(answer)
+    if DRY_RUN:
+        say(answer)
+    elif not spoken and answer:
+        announce(speaker, answer)
 
 
 def process_command(cfg: Config, transcriber: Transcriber, brain: Brain, speaker: Speaker) -> None:
-    import soundfile as sf
-
     try:
-        audio = listener.queue.get(timeout=1)
+        generation, audio = listener.queue.get(timeout=1)
     except queue.Empty:
         return
     try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            wav_path = tmp.name
-        sf.write(wav_path, audio, 16000)
-        try:
-            text = transcriber.transcribe(wav_path)
-        finally:
-            Path(wav_path).unlink(missing_ok=True)
+        if generation is not listener.generation or listener.paused or stop_event.is_set():
+            return
+        text = transcriber.transcribe(listener.prepare(audio))
+        if generation is not listener.generation or listener.paused or stop_event.is_set():
+            return  # нажали паузу в процессе распознавания
         if listener.wake_time:
             say(f"Тайминг: слово → текст = {time.monotonic() - listener.wake_time:.2f} с")
         started = time.monotonic()
@@ -494,7 +270,7 @@ def process_command(cfg: Config, transcriber: Transcriber, brain: Brain, speaker
     except Exception as exc:
         say(f"Ошибка обработки команды: {exc}")
     finally:
-        listener.busy = False
+        listener.finish()
 
 
 def make_icon_image():
@@ -507,18 +283,16 @@ def make_icon_image():
     return image
 
 
-def make_tray(cfg: Config):
+def make_tray(speaker: Speaker):
     import pystray
 
     def toggle(_icon):
-        listener.paused = not listener.paused
+        listener.set_paused(not listener.paused)
         say("Пауза" if listener.paused else "Продолжаю слушать")
 
     def test_voice(_icon):
-        try:
-            Speaker(cfg).speak("Марк на связи.")
-        except Exception as exc:
-            say(f"Ошибка голоса: {exc}")
+        if not ANNOUNCE_LOCK.locked() and not listener.busy:
+            threading.Thread(target=announce, args=(speaker, "Марк на связи."), daemon=True).start()
 
     def quit_app(_icon):
         say("Выход по запросу из трея")
@@ -538,48 +312,36 @@ def make_tray(cfg: Config):
 
 
 def simulate(cfg: Config, path: Path) -> None:
-    """Прогнать WAV через весь конвейер демона (без микрофона)."""
-    import soundfile as sf
-
+    """Одна команда через настоящий автомат захвата, без ожидания в реальном времени."""
     global listener
-    wake = WakeStream(cfg)
-    listener = Listener(cfg, wake)
-    transcriber = Transcriber(cfg)
-    brain = Brain(cfg)
-    speaker = Speaker(cfg)
-
-    data, sr = sf.read(str(path), dtype="float32")
-    if sr != 16000:
-        n = int(len(data) * 16000 / sr)
-        data = np.interp(np.linspace(0, len(data), n), np.arange(len(data)), data).astype("float32")
-    data = np.concatenate([data, np.zeros(16000, dtype="float32")])  # тишина в конце
-
-    for offset in range(0, len(data), listener.block):
-        chunk = data[offset : offset + listener.block]
-        listener.callback(chunk[:, None], len(chunk), None, None)
-        time.sleep(listener.block / 16000)  # подаём аудио в реальном времени
-
-    deadline = time.monotonic() + 60
-    while listener.busy and time.monotonic() < deadline:
-        process_command(cfg, transcriber, brain, speaker)
+    data = read_audio(path)
+    listener = Listener(cfg, WakeStream(cfg))
+    transcriber, brain, speaker = Transcriber(cfg), Brain(cfg), Speaker(cfg)
+    # Даём Sherpa распознать хвост, а затем завершаем VAD даже при коротком WAV.
+    padding = int((max(4.0, float(cfg["wake_silence"])) + 1) * RATE)
+    data = np.pad(data, (0, padding))
+    for offset in range(0, len(data), BLOCK):
+        listener.feed(data[offset : offset + BLOCK], offset / RATE)
+        if listener.busy:
+            listener.wake_time = 0.0  # виртуальные часы не сравниваем с monotonic()
+            process_command(cfg, transcriber, brain, speaker)
+            break
+    else:
+        say("Команда не обнаружена в записи.")
     say("Имитация завершена")
 
 
 def test_wake_file(cfg: Config, path: Path) -> None:
-    import soundfile as sf
-
     wake = WakeStream(cfg)
-    data, sr = sf.read(str(path), dtype="float32")
-    if sr != 16000:
-        n = int(len(data) * 16000 / sr)
-        data = np.interp(np.linspace(0, len(data), n), np.arange(len(data)), data).astype("float32")
-    stream = wake.recognizer.create_stream()
-    for offset in range(0, len(data), 1600):
-        stream.accept_waveform(16000, data[offset : offset + 1600].tolist())
-        while wake.recognizer.is_ready(stream):
-            wake.recognizer.decode_stream(stream)
-    text = wake.recognizer.get_result(stream).lower()
-    found = cfg["wake_word"].lower() in text
+    data = np.pad(read_audio(path), (0, RATE))
+    trigger = wake_pattern(cfg["wake_word"])
+    text = ""
+    found = False
+    for offset in range(0, len(data), BLOCK):
+        text = wake.feed(data[offset : offset + BLOCK]) or text
+        found = bool(trigger.search(text))
+        if found:
+            break
     print(f"Распознано: {text!r}")
     print(f"Слово «{cfg['wake_word']}» найдено: {found}")
 
@@ -605,43 +367,65 @@ def main() -> int:
         simulate(cfg, Path(args.simulate))
         return 0
     if args.do:
-        ensure_server(cfg)
-        handle_text(cfg, Brain(cfg), Speaker(cfg), args.do)
+        intent = parse_intent(strip_wake(args.do, cfg), cfg) if cfg.get("skills_enabled", True) else None
+        if args.dry_run or intent:
+            handle_text(cfg, None, Speaker(cfg), args.do)
+        else:
+            ensure_server(cfg)
+            handle_text(cfg, Brain(cfg), Speaker(cfg), args.do)
         return 0
 
+    from desktop_instance import start_instance
+
+    if not start_instance(stop_event):
+        say("Марк уже запущен")
+        return 0
     say(f"=== Запуск Марка (PID {os.getpid()}) ===")
     server_proc = ensure_server(cfg)
 
     global listener
-    wake = WakeStream(cfg)
-    listener = Listener(cfg, wake)
-    transcriber = Transcriber(cfg)
-    brain = Brain(cfg)
-    speaker = Speaker(cfg)
-    ReminderScheduler(speaker)
-    if cfg.get("warmup", True):
-        say(f"Прогрев модели: {brain.warmup():.2f} с")
-
-    stream = listener.start()
-    say("Марк слушает. Скажите «Марк, ...»")
-
-    icon = make_tray(cfg)
-    threading.Thread(target=icon.run, daemon=True).start()
-
+    stream = icon = None
     try:
+        wake = WakeStream(cfg)
+        listener = Listener(cfg, wake)
+        transcriber = Transcriber(cfg)
+        brain = Brain(cfg)
+        speaker = Speaker(cfg)
+        ReminderScheduler(speaker)
+        if cfg.get("warmup", True):
+            say(f"Прогрев модели: {brain.warmup():.2f} с")
+
+        stream = listener.start()
+        say("Марк слушает. Скажите «Марк, ...»")
+        icon = make_tray(speaker)
+        threading.Thread(target=icon.run, daemon=True).start()
+
+        next_check = time.monotonic() + 15
         while not stop_event.is_set():
-            if not server_alive(cfg):
-                say("Сервер модели пропал, перезапускаю...")
-                server_proc = ensure_server(cfg)
             process_command(cfg, transcriber, brain, speaker)
+            if not stop_event.is_set() and time.monotonic() >= next_check:
+                if server_proc is None or server_proc.poll() is not None:
+                    server_proc = ensure_server(cfg)
+                next_check = time.monotonic() + 15
     except KeyboardInterrupt:
         say("Остановка")
     finally:
-        stream.stop()
-        stream.close()
-        icon.stop()
-        if server_proc and server_proc.poll() is None:
-            server_proc.terminate()
+        stop_event.set()
+        try:
+            if stream is not None:
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()
+        finally:
+            try:
+                if listener is not None:
+                    listener.close()
+                if icon is not None:
+                    icon.stop()
+            finally:
+                if server_proc is not None and server_proc.poll() is None:
+                    server_proc.terminate()
     return 0
 
 

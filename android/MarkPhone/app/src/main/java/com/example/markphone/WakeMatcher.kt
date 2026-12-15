@@ -1,30 +1,16 @@
 package com.example.markphone
 
+/** Only complete wake tokens count. «Маркет», «макет» and «парк» are not wake words. */
 object WakeMatcher {
-    private val variants = listOf("марк", "мак", "марку", "марка", "марко", "марки", "мрак")
+    private val wake = Regex(
+        """(?<![\p{L}\p{N}_])(?:марк|мак|марку|марка|марко|марки|мрак)(?![\p{L}\p{N}_])""",
+        RegexOption.IGNORE_CASE,
+    )
 
-    fun isWake(text: String): Boolean {
-        val low = text.lowercase()
-        if (variants.any { low.contains(it) }) return true
-        return low.split(Regex("[^a-zа-яё]+"))
-            .filter { it.length >= 3 }
-            .any { editDistance(it, "марк") <= 1 }
-    }
+    fun isWake(text: String): Boolean = wake.containsMatchIn(text)
 
-    private fun editDistance(a: String, b: String): Int {
-        val prev = IntArray(b.length + 1) { it }
-        val curr = IntArray(b.length + 1)
-        for (i in a.indices) {
-            curr[0] = i + 1
-            for (j in b.indices) {
-                curr[j + 1] = minOf(
-                    curr[j] + 1,
-                    prev[j + 1] + 1,
-                    prev[j] + if (a[i] == b[j]) 0 else 1,
-                )
-            }
-            for (j in 0..b.length) prev[j] = curr[j]
-        }
-        return prev[b.length]
+    fun commandAfterWake(text: String): String {
+        val match = wake.find(text) ?: return ""
+        return text.substring(match.range.last + 1).trimStart(' ', ',', '!', '.', '?', ':', '-')
     }
 }

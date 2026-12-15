@@ -1,0 +1,9 @@
+# Offline test runtime, Python 3.12. Does not install TTS/STT, Windows hooks or models.
+pytest>=8.4,<10
+numpy>=1.26,<3
+requests>=2.32.4,<3
+soundfile>=0.12.1,<1
+Pillow>=10.3,<14
+psutil>=5.9,<8
+rapidfuzz>=3.6,<4
+websockets>=15,<18

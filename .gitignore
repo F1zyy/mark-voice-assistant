@@ -38,3 +38,12 @@ android/MarkPhone/local.properties
 # Прочее
 .DS_Store
 Thumbs.db
+
+# Offline test runtime / atomic downloads / rotated logs
+.pytest_cache/
+.venv-test/
+models/**/*.part
+.notes-index-*.tmp
+mark_server.log.*
+mark_daemon.log.*
+mark.log.*

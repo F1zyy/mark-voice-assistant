@@ -1,39 +1,65 @@
-"""Короткая память диалога Марка (только в RAM)."""
+"""Короткая память диалога Марка в RAM, раздельно для каждого соединения."""
 
 from __future__ import annotations
 
+import re
+import time
 from collections import deque
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
-_history: deque[dict[str, str]] = deque(maxlen=8)
-_last_question = ""
+
+@dataclass
+class _Session:
+    history: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=8))
+    question: str = ""
+    deadline: float = 0
+
+
+_current: ContextVar[_Session | None] = ContextVar("mark_dialog", default=None)
+
+
+def start_session() -> None:
+    """Вызывать в задаче сокета до asyncio.to_thread: копируется ссылка на сессию."""
+    _current.set(_Session())
+
+
+def _session() -> _Session:
+    state = _current.get()
+    if state is None:
+        state = _Session()
+        _current.set(state)
+    return state
 
 
 def remember(role: str, text: str) -> None:
     if text:
-        _history.append({"role": role, "content": text})
+        _session().history.append({"role": role, "content": text})
 
 
 def messages() -> list[dict[str, str]]:
-    return [dict(item) for item in _history]
+    return [dict(item) for item in _session().history]
 
 
 def set_question(text: str) -> None:
-    global _last_question
-    _last_question = text
+    state = _session()
+    state.question = text
+    state.deadline = time.monotonic() + 10.0 if text else 0
 
 
 def last_question() -> str:
-    return _last_question
+    state = _session()
+    if state.question and time.monotonic() >= state.deadline:
+        state.question = ""
+    return state.question
 
 
 def clear() -> None:
-    _history.clear()
-    _last_question = ""
+    state = _session()
+    state.history.clear()
+    set_question("")
 
 
 def is_confirmation(text: str) -> bool:
-    low = text.lower().strip()
-    return any(
-        word in low
-        for word in ("да", "ага", "конечно", "верно", "открой", "выбери", "первый", "второй", "третий")
-    )
+    """Только явное согласие, не «да» внутри «когда» и не «да, не надо»."""
+    return bool(re.fullmatch(r"(?:да|ага|конечно|верно|подтверждаю)[.!]?", text.casefold().strip()))

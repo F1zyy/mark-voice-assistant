@@ -7,6 +7,18 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,60 +57,76 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
-    private val permissions = mutableListOf(
-        Manifest.permission.RECORD_AUDIO,
-        Manifest.permission.CAMERA,
-    ).apply {
-        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-    }
-
+    private var requestedAction: String? = null
     private val requestPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* статус обновится в сервисе */ }
+    ) {
+        val action = requestedAction
+        requestedAction = null
+        if (hasMicrophone()) {
+            if (action != null) startAssistant(action)
+        } else {
+            MarkState.status.value = "Разрешите доступ к микрофону в настройках приложения"
+        }
+    }
+
+    private fun hasMicrophone() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun startAssistant(action: String) {
+        if (!hasMicrophone()) {
+            requestedAction = action
+            val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            requestPermissions.launch(permissions.toTypedArray())
+            return
+        }
+        try {
+            startForegroundService(Intent(this, MarkService::class.java).setAction(action))
+        } catch (_: IllegalStateException) {
+            MarkState.status.value = "Откройте приложение и повторите запуск"
+        } catch (_: SecurityException) {
+            MarkState.status.value = "Проверьте разрешение на микрофон"
+        }
+    }
 
     override fun onResume() {
         super.onResume()
-        if (PendingAction.has(this)) {
-            startService(Intent(this, MarkService::class.java).apply {
-                action = MarkService.ACTION_FLUSH_PENDING
-            })
+        if (MarkState.active.value) {
+            startService(Intent(this, MarkService::class.java).setAction(MarkService.ACTION_FLUSH_PENDING))
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (intent.getBooleanExtra("auto_open", false) && Build.VERSION.SDK_INT >= 27) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        }
         super.onCreate(savedInstanceState)
-        val needed = permissions.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (needed.isNotEmpty()) requestPermissions.launch(needed.toTypedArray())
-
-        if (intent.getBooleanExtra("auto_connect", false)) {
-            val prefs = getSharedPreferences("mark", MODE_PRIVATE)
-            connect(
-                intent.getStringExtra("host") ?: prefs.getString("host", "192.168.31.35")!!,
-                intent.getIntExtra("port", prefs.getInt("port", 8765)),
-                intent.getStringExtra("token") ?: prefs.getString("token", "mark-2026")!!,
-            )
-        }
-
+        // The launcher activity is exported. Never take host, token or start commands from an intent.
         setContent {
+            val active by MarkState.active.collectAsState()
             val listening by MarkState.listening.collectAsState()
+            val transcript by MarkState.transcript.collectAsState()
+            val answer by MarkState.answer.collectAsState()
             val status by MarkState.status.collectAsState()
-            var showSettings by remember { mutableStateOf(false) }
             val uiPrefs = this@MainActivity.getSharedPreferences("mark", MODE_PRIVATE)
             var host by remember {
-                mutableStateOf(uiPrefs.getString("host", "192.168.31.35") ?: "192.168.31.35")
+                mutableStateOf(uiPrefs.getString("host", "").orEmpty())
             }
             var port by remember {
                 mutableStateOf(uiPrefs.getInt("port", 8765).toString())
             }
             var token by remember {
-                mutableStateOf(uiPrefs.getString("token", "mark-2026") ?: "mark-2026")
+                mutableStateOf(uiPrefs.getString("token", "").orEmpty())
             }
+            var shareApps by remember { mutableStateOf(uiPrefs.getBoolean("share_apps", false)) }
+            var showSettings by remember { mutableStateOf(host.isBlank() || token.length < 24) }
+            val connectionError = remember(host, port, token) {
+                try {
+                    PhoneProtocol.request(host.trim(), port.toIntOrNull() ?: -1, token.trim())
+                    null
+                } catch (e: IllegalArgumentException) {
+                    e.message ?: "Проверьте адрес и токен"
+                }
+            }
+            BackHandler(enabled = showSettings) { showSettings = false }
             var growth by remember { mutableStateOf(0f) }
 
             LaunchedEffect(listening) {
@@ -120,7 +148,7 @@ class MainActivity : ComponentActivity() {
                     surface = Color(0xFF121A24),
                 )
             ) {
-                Box(Modifier.fillMaxSize().background(Color(0xFF0B0F17))) {
+                Box(Modifier.fillMaxSize().background(Color(0xFF0B0F17)).systemBarsPadding()) {
                     if (!showSettings) {
                         Box(
                             Modifier
@@ -134,7 +162,7 @@ class MainActivity : ComponentActivity() {
                         }
 
                         Column(
-                            Modifier.align(Alignment.Center),
+                            Modifier.align(Alignment.Center).padding(24.dp).verticalScroll(rememberScrollState()),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Box(
@@ -153,12 +181,12 @@ class MainActivity : ComponentActivity() {
                                             listOf(Color(0xFF4A91FF), Color(0xFF11417E))
                                         )
                                     )
-                                    .clickable {
-                                        startService(
-                                            Intent(this@MainActivity, MarkService::class.java).apply {
-                                                action = MarkService.ACTION_TALK
-                                            }
-                                        )
+                                    .clickable(enabled = !active || listening) {
+                                        if (active || uiPrefs.getString("token", "").orEmpty().length >= 24) {
+                                            startAssistant(MarkService.ACTION_TALK)
+                                        } else {
+                                            showSettings = true
+                                        }
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -171,21 +199,51 @@ class MainActivity : ComponentActivity() {
                             }
                             Spacer(Modifier.height(28.dp))
                             Text(status, color = Color(0xFF9CB0C6), fontSize = 14.sp)
+                            if (active) {
+                                TextButton(onClick = {
+                                    stopService(Intent(this@MainActivity, MarkService::class.java))
+                                    MarkState.status.value = "Остановлен"
+                                }) { Text("Остановить") }
+                            }
+                            if (transcript.isNotBlank()) Text(transcript, color = Color(0xFF9CB0C6))
+                            if (answer.isNotBlank()) Text(answer, color = Color.White)
                         }
                     } else {
                         Column(
                             Modifier
                                 .fillMaxSize()
+                                .imePadding()
+                                .verticalScroll(rememberScrollState())
                                 .background(Color(0xFF0B0F17))
                                 .padding(24.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Text("Настройки", color = Color.White, fontSize = 20.sp)
-                            OutlinedTextField(host, { host = it }, label = { Text("IP ПК") })
-                            OutlinedTextField(port, { port = it }, label = { Text("Порт") })
-                            OutlinedTextField(token, { token = it }, label = { Text("Токен") })
-                            Button(onClick = {
-                                connect(host, port.toIntOrNull() ?: 8765, token)
+                            OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(),
+                                label = { Text("IP ПК или wss://сервер") }, singleLine = true)
+                            OutlinedTextField(port, { port = it }, Modifier.fillMaxWidth(),
+                                label = { Text("Порт") }, singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                            OutlinedTextField(token, { token = it }, Modifier.fillMaxWidth(),
+                                label = { Text("Токен") }, singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                visualTransformation = PasswordVisualTransformation())
+                            if (connectionError != null) Text(connectionError, color = Color(0xFFFFB4AB))
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Передать список приложений для запуска по имени", Modifier.weight(1f),
+                                    color = Color.White)
+                                Switch(checked = shareApps, onCheckedChange = { shareApps = it })
+                            }
+                            Text("Для локального IP используйте только доверенную сеть или VPN. " +
+                                "Сервер получает текст команды, а при сбое распознавания — её аудио.",
+                                color = Color(0xFF9CB0C6))
+                            TextButton(onClick = {
+                                requestPermissions.launch(arrayOf(Manifest.permission.CAMERA))
+                            }) { Text("Разрешить доступ к фонарику") }
+                            Button(enabled = connectionError == null, onClick = {
+                                uiPrefs.edit().putString("host", host.trim()).putInt("port", port.toInt())
+                                    .putString("token", token.trim()).putBoolean("share_apps", shareApps).apply()
+                                startAssistant(MarkService.ACTION_CONNECT)
                                 showSettings = false
                             }) { Text("Подключиться") }
                             Button(onClick = { showSettings = false }) { Text("Назад") }
@@ -194,16 +252,5 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    private fun connect(host: String, port: Int, token: String) {
-        getSharedPreferences("mark", MODE_PRIVATE).edit()
-            .putString("host", host)
-            .putInt("port", port)
-            .putString("token", token)
-            .apply()
-        startForegroundService(Intent(this, MarkWakeService::class.java))
-        MarkState.status.value = "Марк на связи. Скажите «Марк»"
-        MarkState.listening.value = true
     }
 }

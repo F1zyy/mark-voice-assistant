@@ -1,9 +1,4 @@
-"""Универсальные действия Марка на ПК.
-
-Приложения ищутся по локальному индексу (app_index.json) нечётким поиском.
-Ограничения — только технические: нельзя убить системные процессы, от которых
-зависит сама Windows. Всё остальное разрешено.
-"""
+"""Desktop skills, callable explicitly or through a conservative command parser."""
 
 from __future__ import annotations
 
@@ -11,30 +6,21 @@ import ctypes
 import json
 import os
 import re
-import shlex
 import subprocess
-import time
-from ctypes import wintypes
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import psutil
-from rapidfuzz import fuzz, process
 from PIL import ImageGrab
 
-ROOT = Path(__file__).resolve().parent
+from desktop_apps import config as _cfg
+from desktop_apps import key, process_keys, resolve_app, window_action
+from reminders import DURATION, WHEN
 
-HWND_BROADCAST = 0xFFFF
-WM_APPCOMMAND = 0x0319
-APPCOMMAND_VOLUME_MUTE = 8
-APPCOMMAND_VOLUME_DOWN = 9
-APPCOMMAND_VOLUME_UP = 10
-APPCOMMAND_MEDIA_NEXTTRACK = 11
-APPCOMMAND_MEDIA_PREVIOUSTRACK = 12
-APPCOMMAND_MEDIA_STOP = 13
-APPCOMMAND_MEDIA_PLAY_PAUSE = 14
+ROOT = Path(__file__).resolve().parent
 
 TOOLS = [
     {
@@ -323,186 +309,121 @@ TOOLS = [
 ]
 
 
-def _cfg() -> dict:
+@contextmanager
+def _audio_context():
+    import comtypes
+
+    comtypes.CoInitialize()
     try:
-        return json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        from pycaw.pycaw import AudioUtilities
+
+        yield AudioUtilities
+    finally:
+        comtypes.CoUninitialize()
 
 
-def _normalize(value: str) -> str:
-    value = value.lower().strip()
-    return re.sub(r"[\s\-_.,:!?()]+", " ", value)
+def _set_volume(direction: str) -> str:
+    """Set mute explicitly: repeating "выключи звук" must never unmute."""
+    with _audio_context() as audio:
+        speakers = audio.GetSpeakers()
+        if hasattr(speakers, "EndpointVolume"):
+            endpoint = speakers.EndpointVolume
+        else:  # Older supported pycaw versions.
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import IAudioEndpointVolume
+
+            endpoint = speakers.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            endpoint = endpoint.QueryInterface(IAudioEndpointVolume)
+        if direction in ("mute", "unmute"):
+            endpoint.SetMute(int(direction == "mute"), None)
+        elif direction == "up":
+            endpoint.VolumeStepUp(None)
+        else:
+            endpoint.VolumeStepDown(None)
+    return {
+        "up": "Сделал громче", "down": "Сделал тише",
+        "mute": "Выключил звук", "unmute": "Включил звук",
+    }[direction]
 
 
-def _app_index() -> list[dict]:
-    path = ROOT / _cfg().get("app_index", "app_index.json")
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-
-
-def resolve_app(name: str) -> dict | None:
-    """Найти приложение в индексе по русскому названию или опечатке."""
-    cfg = _cfg()
-    aliases = cfg.get("aliases", {})
-    raw = _normalize(name)
-
-    if any(word in raw for word in ("настройки", "параметры", "settings")):
-        return {"name": "Настройки", "target": "ms-settings:", "args": ""}
-    if "панель управления" in raw:
-        return {"name": "Панель управления", "target": "control.exe", "args": ""}
-
-    index = _app_index()
-    if not index:
-        return None
-    names = [entry["name"] for entry in index]
-
-    # Если пользователь задал явный синоним — ищем только его, без «похожих».
-    if raw in aliases:
-        target_name = _normalize(aliases[raw])
-        for entry in index:
-            if target_name == _normalize(entry["name"]) or target_name in _normalize(entry["name"]):
-                return entry
-        return None
-
-    key = raw
-    exact = process.extractOne(key, names, scorer=fuzz.WRatio, score_cutoff=75)
-    if not exact:
-        return None
-    return next(entry for entry in index if entry["name"] == exact[0])
-
-
-def _send_app_command(code: int) -> None:
-    user32 = ctypes.windll.user32
-    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, code << 16)
-
-
-def _window_titles() -> dict[int, list[str]]:
-    import win32gui
-    import win32process
-
-    titles: dict[int, list[str]] = {}
-
-    def callback(hwnd, _unused):
-        if not win32gui.IsWindowVisible(hwnd):
-            return
-        title = win32gui.GetWindowText(hwnd)
-        if not title:
-            return
-        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-        titles.setdefault(pid, []).append(title.lower())
-
-    win32gui.EnumWindows(callback, None)
-    return titles
-
-
-def _protected() -> set[str]:
-    default = {
-        "csrss.exe", "winlogon.exe", "svchost.exe", "services.exe", "lsass.exe",
-        "smss.exe", "wininit.exe", "system", "registry", "python.exe", "pythonw.exe",
-    }
-    return {name.lower() for name in _cfg().get("protected_processes", default)}
-
-
-def _matches(query: str, candidate: str, cutoff: int = 65) -> bool:
-    a, b = _normalize(query), _normalize(candidate)
-    if not a or not b:
-        return False
-    if a in b or b in a:
-        return True
-    return fuzz.WRatio(a, b) >= cutoff
-
-
-def _set_session_volume(app: str, direction: str) -> str:
-    from comtypes import CoInitialize
-
-    from pycaw.pycaw import AudioUtilities
-
-    try:
-        CoInitialize()
-    except Exception:
-        pass
-    sessions = AudioUtilities.GetAllSessions()
+def _set_session_volume(app: str, direction: str, cfg: dict) -> str:
+    names = process_keys(app, resolve_app(app, cfg, fuzzy=False))
     changed = 0
-    for session in sessions:
-        try:
-            executable = getattr(session, "ExecutablePath", "") or ""
-            process_name = Path(executable).name if executable else ""
-            if not process_name:
-                session_process = getattr(session, "Process", None)
-                if session_process is not None:
-                    process_name = session_process.name()
-            if not _matches(app, process_name, 70):
-                continue
-            volume = session.SimpleAudioVolume
-            if volume is None:
-                continue
-            if direction == "mute":
-                volume.SetMute(1, None)
-            elif direction == "unmute":
-                volume.SetMute(0, None)
-            else:
-                getter = getattr(volume, "GetMasterVolume", None) or getattr(volume, "GetVolume", None)
-                setter = getattr(volume, "SetMasterVolume", None) or getattr(volume, "SetVolume", None)
-                if getter is None or setter is None:
+    with _audio_context() as audio:
+        for session in audio.GetAllSessions():
+            try:
+                process = session.Process
+                if process is None or key(process.name()).removesuffix(".exe") not in names:
                     continue
-                current = getter()
-                step = 0.1
-                new = min(1.0, max(0.0, current + step if direction == "up" else current - step))
-                setter(new, None)
-            changed += 1
-        except Exception:
-            continue
-    return f"Громкость изменена для приложений: {changed}" if changed else "Приложение с звуком не найдено"
+                volume = session.SimpleAudioVolume
+                if direction in ("mute", "unmute"):
+                    volume.SetMute(int(direction == "mute"), None)
+                else:
+                    value = volume.GetMasterVolume() + (0.1 if direction == "up" else -0.1)
+                    volume.SetMasterVolume(min(1.0, max(0.0, value)), None)
+                changed += 1
+            except (OSError, psutil.Error):
+                continue  # App closed while iterating sessions.
+    return f"Изменил громкость: {app}" if changed else "Приложение со звуком не найдено"
 
 
-def _open_file(query: str) -> str:
-    cfg = _cfg()
-    folders = [Path(p) for p in cfg.get("search_folders", [])]
-    if not folders:
-        folders = [
-            Path.home() / "Documents",
-            Path.home() / "Downloads",
-            Path.home() / "Desktop",
-            Path.home() / "Pictures",
-        ]
+# Opening a document by voice must not launch scripts, installers or shortcuts.
+_DOCUMENTS = {
+    ".pdf", ".docx", ".txt", ".rtf", ".md", ".odt", ".xlsx", ".csv", ".ods",
+    ".pptx", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp3", ".wav", ".mp4",
+}
+
+
+def _open_file(query: str, cfg: dict) -> str:
+    folders = cfg.get("search_folders") or [
+        Path.home() / folder for folder in ("Documents", "Downloads", "Desktop", "Pictures")
+    ]
     raw = query.strip().strip('"')
-    candidate = Path(os.path.expandvars(raw))
-    if candidate.exists():
-        os.startfile(str(candidate))
-        return f"Открыл: {candidate}"
-
-    key = _normalize(raw)
-    path_aliases = _cfg().get("path_aliases", {})
-    key = _normalize(path_aliases.get(key, key))
-    best = None
+    if not raw:
+        return "Уточните имя файла или папки."
+    aliases = {"документы": "Documents", "загрузки": "Downloads", "рабочий стол": "Desktop",
+               "изображения": "Pictures", **cfg.get("path_aliases", {})}
+    requested = Path(os.path.expandvars(aliases.get(key(raw), raw))).expanduser()
+    if ".." in requested.parts or str(requested).startswith(("//", "\\\\")):
+        return "Укажите локальный файл в папке поиска."
+    matches = set()
     for folder in folders:
-        if not folder.exists():
+        try:
+            root = Path(os.path.expandvars(str(folder))).expanduser().resolve(strict=True)
+            if requested.is_absolute() and not requested.is_relative_to(root):
+                continue
+            candidate = root / requested
+            if candidate.exists():
+                possible = [candidate]
+            elif requested.parent != Path("."):
+                continue
+            elif key(requested.name) == key(root.name):
+                possible = [root]
+            else:
+                possible = [item for item in root.iterdir()
+                            if key(requested.name) in (key(item.name), key(item.stem))]
+            for path in possible:
+                actual = path.resolve(strict=True)
+                if not actual.is_relative_to(root):
+                    continue
+                if actual.is_dir() or (actual.is_file() and actual.suffix.lower() in _DOCUMENTS):
+                    matches.add(actual)
+        except (OSError, RuntimeError, ValueError):
             continue
-        if _matches(key, folder.name, 70):
-            best = folder
-            break
-        for child in folder.iterdir():
-            if _matches(key, child.name, 70):
-                best = child
-                break
-        if best:
-            break
-    if not best:
-        return f"Не нашёл файл или папку: {raw}"
-    os.startfile(str(best))
-    return f"Открыл: {best}"
+    if not matches:
+        return f"Не нашёл файл или папку в разрешённых каталогах: {raw}"
+    if len(matches) > 1:
+        return "Нашёл несколько вариантов. Уточните полный путь."
+    target = matches.pop()
+    os.startfile(str(target))
+    return f"Открыл: {target}"
 
 
-def _cdp_pages() -> list[dict]:
-    port = int(_cfg().get("chrome_debug_port", 9222))
+def _cdp_pages(port: int) -> list[dict]:
     try:
         import requests
 
-        response = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2)
+        response = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=1, allow_redirects=False)
         response.raise_for_status()
         return [
             page
@@ -522,21 +443,30 @@ def _cdp_command(websocket_url: str, method: str, params: dict):
         ws.send(
             json_module.dumps({"id": 1, "method": method, "params": params})
         )
-        while True:
+        for _ in range(32):
             message = json_module.loads(ws.recv())
             if message.get("id") == 1:
+                if "error" in message:
+                    raise RuntimeError("Браузер отклонил команду")
                 return message.get("result", {})
+        raise RuntimeError("Не удалось подтвердить команду браузера")
     finally:
         ws.close()
 
 
-def _browser_media(action: str) -> str | None:
+def _browser_media(action: str, cfg: dict) -> str | None:
     """Управляет видео в YouTube через DevTools без перехвата фокуса."""
-    for page in _cdp_pages():
-        url = page.get("url", "")
-        if "youtube.com" not in url:
+    if action == "stop":
+        return None
+    port = int(cfg.get("chrome_debug_port", 9222))
+    for page in _cdp_pages(port):
+        host = urlsplit(page.get("url", "")).hostname or ""
+        if host != "youtube.com" and not host.endswith(".youtube.com"):
             continue
         target = page["webSocketDebuggerUrl"]
+        ws = urlsplit(target)
+        if ws.scheme != "ws" or ws.hostname not in ("127.0.0.1", "localhost", "::1") or ws.port != port:
+            continue
         if action == "play_pause":
             expression = (
                 "(()=>{const v=document.querySelector('video'); if(!v) return 'no-video'; "
@@ -555,131 +485,24 @@ def _browser_media(action: str) -> str | None:
             _cdp_command(
                 target,
                 "Input.dispatchKeyEvent",
-                {"type": "keyDown", "key": key, "code": f"Key{key.upper()}", "windowsVirtualKeyCode": code},
+                {"type": "keyDown", "key": key, "code": f"Key{key.upper()}", "windowsVirtualKeyCode": code, "modifiers": 8},
             )
             _cdp_command(
                 target,
                 "Input.dispatchKeyEvent",
-                {"type": "keyUp", "key": key, "code": f"Key{key.upper()}", "windowsVirtualKeyCode": code},
+                {"type": "keyUp", "key": key, "code": f"Key{key.upper()}", "windowsVirtualKeyCode": code, "modifiers": 8},
             )
             return f"YouTube: {action}"
     return None
 
 
-def _media_key_focus(action: str) -> str:
-    """Запасной вариант: медиа-клавиша с временным фокусом на браузере."""
-    import win32gui
-
-    codes = {"play_pause": 0xB3, "next": 0xB0, "previous": 0xB1, "stop": 0xB2}
-    if action not in codes:
-        return "Ошибка: неизвестное действие с медиа."
-    previous = win32gui.GetForegroundWindow()
-    titles = _window_titles()
-    hwnd_target = None
-    for pid, names in titles.items():
-        if any("youtube" in name.lower() or "chrome" in name.lower() for name in names):
-            candidates = _windows_for_pid(pid)
-            if candidates:
-                hwnd_target = candidates[0]
-                break
-    if hwnd_target is None:
-        _send_app_command(codes[action])
-        return "Медиа-команда отправлена"
-    try:
-        _bring_to_front(hwnd_target)
-        time.sleep(0.2)
-        user32 = ctypes.windll.user32
-        user32.keybd_event(codes[action], 0, 0, 0)
-        user32.keybd_event(codes[action], 0, 2, 0)
-        time.sleep(0.2)
-    finally:
-        if previous and win32gui.IsWindow(previous):
-            try:
-                win32gui.SetForegroundWindow(previous)
-            except Exception:
-                pass
+def _media_key(action: str) -> str:
+    """Send an actual media key, not its virtual-key code as a WM_APPCOMMAND."""
+    code = {"play_pause": 0xB3, "next": 0xB0, "previous": 0xB1, "stop": 0xB2}[action]
+    user32 = ctypes.windll.user32
+    user32.keybd_event(code, 0, 0, 0)
+    user32.keybd_event(code, 0, 2, 0)
     return "Медиа-команда отправлена"
-
-
-def _bring_to_front(hwnd: int) -> bool:
-    import win32con
-    import win32gui
-    import win32process
-
-    try:
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.SetForegroundWindow(hwnd)
-        return True
-    except Exception:
-        pass
-    try:
-        current_thread = ctypes.windll.kernel32.GetCurrentThreadId()
-        target_thread = win32process.GetWindowThreadProcessId(hwnd)[0]
-        ctypes.windll.user32.AttachThreadInput(current_thread, target_thread, True)
-        ctypes.windll.user32.BringWindowToTop(hwnd)
-        ctypes.windll.user32.SetForegroundWindow(hwnd)
-        ctypes.windll.user32.AttachThreadInput(current_thread, target_thread, False)
-        return True
-    except Exception:
-        return False
-
-
-def _windows_for_pid(pid: int) -> list[int]:
-    import win32gui
-    import win32process
-
-    found: list[int] = []
-
-    def callback(hwnd, _unused):
-        if win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd):
-            if win32process.GetWindowThreadProcessId(hwnd)[1] == pid:
-                found.append(hwnd)
-
-    win32gui.EnumWindows(callback, None)
-    return found
-
-
-def _restore_app_window(query: str) -> str | None:
-    """Если приложение уже запущено — развернуть его окно вместо нового запуска."""
-    import win32con
-    import win32gui
-
-    titles = _window_titles()
-    for proc in psutil.process_iter(["pid", "name"]):
-        try:
-            name = proc.info["name"] or ""
-            names = titles.get(proc.info["pid"], [])
-            if not (_matches(query, name) or any(_matches(query, item) for item in names)):
-                continue
-            for hwnd in _windows_for_pid(proc.info["pid"]):
-                if win32gui.IsIconic(hwnd):
-                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                else:
-                    win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-                _bring_to_front(hwnd)
-                return f"Развернул: {name or query}"
-        except Exception:
-            continue
-    return None
-
-
-def _minimize_app(query: str) -> str | None:
-    import win32con
-    import win32gui
-
-    titles = _window_titles()
-    for proc in psutil.process_iter(["pid", "name"]):
-        try:
-            name = proc.info["name"] or ""
-            names = titles.get(proc.info["pid"], [])
-            if not (_matches(query, name) or any(_matches(query, item) for item in names)):
-                continue
-            for hwnd in _windows_for_pid(proc.info["pid"]):
-                win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
-                return f"Свернул: {name or query}"
-        except Exception:
-            continue
-    return None
 
 
 MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря")
@@ -702,7 +525,7 @@ def _paste_text(text: str) -> str:
     user32.keybd_event(vk_v, 0, 0, 0)
     user32.keybd_event(vk_v, 0, keyup, 0)
     user32.keybd_event(vk_control, 0, keyup, 0)
-    return f"Ввёл текст: {text}"
+    return "Текст вставлен"
 
 
 def _system_info(kind: str) -> str:
@@ -711,149 +534,88 @@ def _system_info(kind: str) -> str:
         return f"Сейчас {now:%H:%M}"
     if kind == "date":
         return f"Сегодня {now.day} {MONTHS[now.month - 1]} {now.year} года"
+    if kind == "cpu":
+        return f"Загрузка процессора {int(psutil.cpu_percent(interval=0.1))} процентов"
     memory = psutil.virtual_memory()
     if kind == "memory":
         return f"Свободно {memory.available // (1024 ** 3)} гигабайт из {memory.total // (1024 ** 3)}"
-    if kind == "cpu":
-        return f"Загрузка процессора {int(psutil.cpu_percent(interval=0.4))} процентов"
     return (
         f"{now:%H:%M}, {now.day} {MONTHS[now.month - 1]} {now.year}. "
-        f"Процессор {int(psutil.cpu_percent(interval=0.4))} процентов, "
+        f"Процессор {int(psutil.cpu_percent(interval=0.1))} процентов, "
         f"памяти свободно {memory.available // (1024 ** 3)} гигабайт."
     )
 
 
-def _open_url_background(url: str) -> bool:
-    cfg = _cfg()
+def _open_url_background(url: str, cfg: dict) -> str:
+    import requests
+
     port = int(cfg.get("chrome_debug_port", 9222))
     try:
-        import requests
-
-        requests.get(f"http://127.0.0.1:{port}/json/version", timeout=1).raise_for_status()
-        requests.put(f"http://127.0.0.1:{port}/json/new?{quote(url, safe='')}", timeout=5)
-        return True
-    except Exception:
+        endpoint = f"http://127.0.0.1:{port}/json/new?{quote(url, safe='')}"
+        response = requests.put(endpoint, timeout=1, allow_redirects=False)
+        if 200 <= response.status_code < 300:
+            return "Открыл поиск в браузере"
+        return "Браузер отклонил запрос на открытие вкладки."
+    except requests.ConnectionError:
         pass
+    except requests.RequestException:
+        return "Не удалось подтвердить открытие вкладки."
 
-    import win32con
-    import win32gui
-    import win32process
-
-    browser = cfg.get("browser_path", "")
-    if not browser or not Path(browser).exists():
-        return False
-    previous = win32gui.GetForegroundWindow()
-    try:
-        proc = subprocess.Popen([browser, "--new-window", url], shell=False)
-    except Exception:
-        return False
-    time.sleep(2)
-    windows: list[int] = []
-
-    def callback(hwnd, _unused):
-        if win32gui.IsWindowVisible(hwnd):
-            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-            if pid == proc.pid:
-                windows.append(hwnd)
-
-    win32gui.EnumWindows(callback, None)
-    for hwnd in windows:
-        try:
-            win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-            win32gui.SetWindowPos(
-                hwnd, win32con.HWND_BOTTOM, 0, 0, 0, 0,
-                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
-            )
-        except Exception:
-            continue
-    if previous and win32gui.IsWindow(previous):
-        try:
-            win32gui.SetForegroundWindow(previous)
-        except Exception:
-            pass
-    return True
+    browser = cfg.get("browser_path")
+    if not browser or not Path(browser).is_file():
+        return "Не удалось открыть браузер"
+    # Ask Windows not to activate the window. An existing browser may ignore this.
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 4  # SW_SHOWNOACTIVATE
+    subprocess.Popen([browser, "--new-window", url], shell=False, startupinfo=info)
+    return "Отправил запрос на открытие поиска"
 
 
 def execute_tool(name: str, arguments: dict[str, Any], cfg: dict | None = None, dry_run: bool = False) -> str:
-    cfg = cfg or _cfg()
-    label = f"{name}({json.dumps(arguments, ensure_ascii=False)})"
     if dry_run:
-        return f"Без выполнения (dry-run): {label}"
+        return f"Без выполнения (dry-run): {name}({json.dumps(arguments, ensure_ascii=False)})"
+    if cfg is None:
+        cfg = _cfg()
 
     try:
-        if name == "open_app":
-            app = str(arguments.get("app", ""))
-            restored = _restore_app_window(app)
-            if restored:
-                return restored
-            resolved = resolve_app(app)
+        if name in {"open_app", "minimize_app", "close_app"}:
+            app = str(arguments.get("app", "")).strip()
+            if not app:
+                return "Уточните название приложения."
+            resolved = resolve_app(app, cfg, fuzzy=name == "open_app")
+            result = window_action(name, app, cfg, resolved)
+            if result:
+                return result
+            if name != "open_app":
+                return f"Не нашёл открытое окно «{app}». Уточните название."
             if not resolved:
                 return f"Не нашёл приложение «{app}». Скажите «Марк, обнови список приложений»."
             target, args = resolved["target"], resolved.get("args", "")
-            if target.lower().startswith("ms-") or target.lower().endswith((".lnk", ".url")):
-                os.startfile(target)
-            elif target.lower().endswith(".exe"):
-                parts = [target] + shlex.split(args)
-                subprocess.Popen(parts, shell=False, cwd=str(ROOT))
+            if target.lower().endswith(".exe"):
+                # Shortcut arguments use Windows quoting, not POSIX shlex.
+                cmd = subprocess.list2cmdline([target]) + (" " + args if args else "")
+                subprocess.Popen(cmd, executable=target, shell=False, cwd=str(ROOT))
             else:
                 os.startfile(target)
             return f"Открыл: {resolved['name']}"
 
-        if name == "minimize_app":
-            result = _minimize_app(str(arguments.get("app", "")))
-            return result or "Не нашёл открытое приложение, чтобы свернуть"
-
-        if name == "close_app":
-            app = str(arguments.get("app", ""))
-            resolved = resolve_app(app)
-            wanted = Path(resolved["target"]).stem if resolved else app
-            titles = _window_titles()
-            closed = []
-            for proc in psutil.process_iter(["pid", "name"]):
-                try:
-                    pname = proc.info["name"] or ""
-                    if pname.lower() in _protected():
-                        continue
-                    window_titles = titles.get(proc.info["pid"], [])
-                    if _matches(wanted, pname) or any(_matches(wanted, t) for t in window_titles):
-                        proc.terminate()
-                        closed.append(pname)
-                except Exception:
-                    continue
-            return f"Закрыл: {', '.join(closed)}" if closed else f"Не нашёл открытое приложение «{app}»"
-
-        if name == "set_volume":
-            direction = str(arguments.get("direction", ""))
+        if name in {"set_volume", "set_app_volume"}:
+            direction = arguments.get("direction")
             if direction not in ("up", "down", "mute", "unmute"):
                 return "Ошибка: неизвестное направление громкости."
-            _send_app_command(
-                {"up": APPCOMMAND_VOLUME_UP, "down": APPCOMMAND_VOLUME_DOWN,
-                 "mute": APPCOMMAND_VOLUME_MUTE, "unmute": APPCOMMAND_VOLUME_MUTE}[direction]
-            )
-            return {"up": "Сделал громче", "down": "Сделал тише", "mute": "Выключил звук", "unmute": "Включил звук"}[direction]
+            if name == "set_volume":
+                return _set_volume(direction)
+            return _set_session_volume(str(arguments.get("app", "")), direction, cfg)
 
         if name == "media_control":
-            action = str(arguments.get("action", ""))
-            codes = {
-                "play_pause": APPCOMMAND_MEDIA_PLAY_PAUSE,
-                "next": APPCOMMAND_MEDIA_NEXTTRACK,
-                "previous": APPCOMMAND_MEDIA_PREVIOUSTRACK,
-                "stop": APPCOMMAND_MEDIA_STOP,
-            }
-            if action not in codes:
+            action = arguments.get("action")
+            if action not in ("play_pause", "next", "previous", "stop"):
                 return "Ошибка: неизвестное действие с медиа."
-            browser_result = _browser_media(action)
-            if browser_result:
-                return browser_result
-            return _media_key_focus(action)
-
-        if name == "set_app_volume":
-            return _set_session_volume(
-                str(arguments.get("app", "")), str(arguments.get("direction", "down"))
-            )
+            return _browser_media(action, cfg) or _media_key(action)
 
         if name == "open_path":
-            return _open_file(str(arguments.get("path", "")))
+            return _open_file(str(arguments.get("path", "")), cfg)
 
         if name in ("add_reminder", "list_reminders", "cancel_reminder"):
             import reminders as reminders_module
@@ -874,7 +636,7 @@ def execute_tool(name: str, arguments: dict[str, Any], cfg: dict | None = None, 
 
             text = str(arguments.get("text", ""))
             pyperclip.copy(text)
-            return f"Скопировано в буфер: {text}"
+            return "Текст скопирован в буфер"
 
         if name == "type_text":
             return _paste_text(str(arguments.get("text", "")))
@@ -886,14 +648,14 @@ def execute_tool(name: str, arguments: dict[str, Any], cfg: dict | None = None, 
             query = str(arguments.get("query", "")).strip()
             if not query:
                 return "Ошибка: пустой запрос."
-            engine = _cfg().get("search_engine", "google")
+            engine = cfg.get("search_engine", "google")
             template = (
                 "https://www.google.com/search?q={}"
                 if engine == "google"
                 else "https://yandex.ru/search/?text={}"
             )
             url = template.format(quote(query, safe=""))
-            return "Поиск открыт в фоновой вкладке" if _open_url_background(url) else "Не удалось открыть браузер"
+            return _open_url_background(url, cfg)
 
         if name == "refresh_apps":
             import build_app_index
@@ -919,13 +681,14 @@ def execute_tool(name: str, arguments: dict[str, Any], cfg: dict | None = None, 
             return notes_module.build_index()
 
         if name == "lock_screen":
-            ctypes.windll.user32.LockWorkStation()
-            return "Экран заблокирован"
+            if ctypes.windll.user32.LockWorkStation():
+                return "Запросил блокировку экрана"
+            return "Не удалось заблокировать экран"
 
         if name == "screenshot":
             folder = Path(cfg.get("screenshot_dir", str(Path.home() / "Pictures" / "Mark")))
             folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f"screen_{datetime.now():%Y%m%d_%H%M%S}.png"
+            path = folder / f"screen_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
             ImageGrab.grab().save(str(path))
             return f"Скриншот сохранён: {path}"
 
@@ -934,63 +697,107 @@ def execute_tool(name: str, arguments: dict[str, Any], cfg: dict | None = None, 
         return f"Ошибка при выполнении: {exc}"
 
 
-def parse_intent(text: str, cfg: dict | None = None) -> tuple[str, dict[str, Any]] | None:
-    """Запасной разбор, если модель не вызвала инструмент."""
-    cfg = cfg or _cfg()
-    low = _normalize(text)
+# Keep command words separate from payloads: never lowercase a URL, a filename
+# or dictated text, and never treat "пауза" inside a reminder as a media command.
+_SIMPLE = {
+    "пауза": ("media_control", "action", "play_pause"),
+    "поставь на паузу": ("media_control", "action", "play_pause"),
+    "приостанови": ("media_control", "action", "play_pause"),
+    "продолжи": ("media_control", "action", "play_pause"),
+    "возобнови": ("media_control", "action", "play_pause"),
+    "следующая песня": ("media_control", "action", "next"),
+    "следующий трек": ("media_control", "action", "next"),
+    "предыдущая песня": ("media_control", "action", "previous"),
+    "предыдущий трек": ("media_control", "action", "previous"),
+    "прочитай буфер": ("read_clipboard", None, None),
+    "прочитай буфер обмена": ("read_clipboard", None, None),
+    "что в буфере": ("read_clipboard", None, None),
+    "сколько времени": ("system_info", "kind", "time"),
+    "который час": ("system_info", "kind", "time"),
+    "какая дата": ("system_info", "kind", "date"),
+    "какое число": ("system_info", "kind", "date"),
+    "сколько памяти свободно": ("system_info", "kind", "memory"),
+    "загрузка процессора": ("system_info", "kind", "cpu"),
+    "обнови список приложений": ("refresh_apps", None, None),
+    "обнови приложения": ("refresh_apps", None, None),
+    "скриншот": ("screenshot", None, None),
+    "сделай скриншот": ("screenshot", None, None),
+    "сделай снимок экрана": ("screenshot", None, None),
+    "заблокируй экран": ("lock_screen", None, None),
+    "какие напоминания": ("list_reminders", None, None),
+    "список напоминаний": ("list_reminders", None, None),
+    "покажи последние заметки": ("recent_notes", None, None),
+    "обнови заметки": ("refresh_notes", None, None),
+}
+_PAYLOADS = (
+    (r"скопируй в буфер(?: обмена)?", "write_clipboard", "text"),
+    (r"напечатай|введи текст", "type_text", "text"),
+    (r"найди в (?:интернете|google|гугле)", "search_web", "query"),
+    (r"отмени напоминание(?: про)?", "cancel_reminder", "query"),
+    (r"что я писал про|найди в заметках", "search_notes", "query"),
+    (r"открой заметку|прочитай заметку", "get_note", "name"),
+)
+_DIRECTIONS = {
+    "тише": "down", "уменьши звук": "down", "убавь звук": "down",
+    "громче": "up", "увеличь звук": "up", "прибавь звук": "up",
+    "выключи звук": "mute", "включи звук": "unmute",
+}
+_MORE_ACTIONS = re.compile(
+    r"[,;.!?]|\b(?:и|затем|потом|после этого|не|или)\b", re.I
+)
 
-    if any(w in low for w in ("пауза", "поставь на паузу", "приостанови")):
-        return "media_control", {"action": "play_pause"}
-    if "продолжи" in low or "возобнови" in low:
-        return "media_control", {"action": "play_pause"}
-    if any(w in low for w in ("следующая", "следующий трек", "дальше")):
-        return "media_control", {"action": "next"}
-    if any(w in low for w in ("предыдущая", "предыдущий трек", "назад")):
-        return "media_control", {"action": "previous"}
-    if "напомни" in low:
-        rest = low.split("напомни", 1)[1].strip()
-        return "add_reminder", {"text": rest, "when": rest}
-    if "какие напоминания" in low or "список напоминаний" in low:
-        return "list_reminders", {}
-    if "отмени напоминание" in low:
-        return "cancel_reminder", {"query": low.split("отмени напоминание", 1)[1].strip()}
-    if "прочитай буфер" in low or "что в буфере" in low:
-        return "read_clipboard", {}
-    if "скопируй в буфер" in low:
-        return "write_clipboard", {"text": low.split("скопируй в буфер", 1)[1].strip()}
-    if "напечатай" in low or "введи текст" in low:
-        query = low.split("напечатай", 1)[-1].split("введи текст", 1)[-1].strip()
-        return "type_text", {"text": query}
-    if "сколько времени" in low:
-        return "system_info", {"kind": "time"}
-    if "какая дата" in low or "какое число" in low:
-        return "system_info", {"kind": "date"}
-    if "найди в интернете" in low or "найди в google" in low:
-        query = low.split("найди в интернете", 1)[-1].split("найди в google", 1)[-1].strip()
-        return "search_web", {"query": query}
-    if "обнови список приложений" in low or "обнови приложения" in low:
-        return "refresh_apps", {}
-    if any(w in low for w in ("скриншот", "снимок экрана")):
-        return "screenshot", {}
-    if "заблокируй экран" in low:
-        return "lock_screen", {}
-    if any(w in low for w in ("тише", "уменьши звук", "убавь звук")):
-        return "set_volume", {"direction": "down"}
-    if any(w in low for w in ("громче", "увеличь звук", "прибавь звук")):
-        return "set_volume", {"direction": "up"}
-    if "выключи звук" in low:
-        return "set_volume", {"direction": "mute"}
-    if "включи звук" in low:
-        return "set_volume", {"direction": "unmute"}
-    if "открой папку" in low or "открой файл" in low:
-        query = low.split("открой", 1)[1].strip()
-        query = re.sub(r"^(папку|файл)\s+", "", query)
-        return "open_path", {"path": query}
-    for verb in ("открой", "запусти", "закрой", "сверни"):
-        if verb in low:
-            rest = low.split(verb, 1)[1].strip()
-            if verb == "сверни":
-                return "minimize_app", {"app": rest}
-            name = "close_app" if verb == "закрой" else "open_app"
-            return name, {"app": rest}
+
+def parse_intent(text: str, cfg: dict | None = None) -> tuple[str, dict[str, Any]] | None:
+    """Only self-contained, explicit commands. Ambiguity belongs to dialogue."""
+    wake = (cfg or {}).get("wake_word", "Марк")
+    raw = re.sub(r"^" + re.escape(wake) + r"\b[\s,:\-]*", "", text.strip(), flags=re.I)
+    raw = re.sub(r"^пожалуйста[,\s]+", "", raw, flags=re.I)
+    for pattern, action, field in _PAYLOADS:
+        match = re.fullmatch(rf"(?:{pattern})(?:\s*[:,]\s*|\s+)(.+)", raw, re.I | re.S)
+        if match:
+            value = match[1].strip()
+            return (action, {field: value}) if value else None
+    note = re.fullmatch(r"(?:добавь в заметки|запиши в заметки|создай заметку)[:,\s]+(.+)", raw, re.I | re.S)
+    if note and note[1].strip():
+        return "add_note", {"title": "Заметка", "text": note[1].strip()}
+    clean = raw.rstrip(".!?").strip()
+    normalized = key(clean)
+    if normalized in _SIMPLE:
+        action, field, value = _SIMPLE[normalized]
+        return action, {field: value} if field else {}
+    if normalized.startswith("напомни"):
+        for pattern in (
+            rf"(?P<when>{WHEN})[,\s]+(?P<text>.+)",
+            rf"(?P<text>.+?)[,\s]+(?P<when>{WHEN})",
+        ):
+            reminder = re.fullmatch(r"напомни(?: мне)?\s+" + pattern, clean, re.I)
+            if reminder:
+                return "add_reminder", {"when": reminder["when"], "text": reminder["text"].strip()}
+        return None
+    timer = re.fullmatch(rf"(?:поставь |запусти )?таймер на ({DURATION})", normalized)
+    if timer:
+        return "add_reminder", {"when": "через " + timer[1], "text": "Таймер истёк"}
+    volume = re.fullmatch(
+        r"(?:сделай )?(" + "|".join(_DIRECTIONS) + r")(?: (?:только |в )?(.+))?", normalized
+    )
+    if volume:
+        direction = _DIRECTIONS[volume[1]]
+        if not volume[2]:
+            return "set_volume", {"direction": direction}
+        if not _MORE_ACTIONS.search(volume[2]):
+            return "set_app_volume", {"direction": direction, "app": volume[2]}
+        return None
+    match = re.fullmatch(r"(открой|запусти|закрой|сверни)\s+(.+)", clean, re.I)
+    if match:
+        verb, target = match[1].casefold(), match[2].strip()
+        if verb == "открой":
+            file_match = re.fullmatch(r"(?:папку|файл)\s+(.+)", target, re.I)
+            if file_match:
+                return "open_path", {"path": file_match[1].strip()}
+            if key(target) in {"документы", "загрузки", "рабочий стол", "изображения"}:
+                return "open_path", {"path": target}
+        if _MORE_ACTIONS.search(target):
+            return None
+        action = {"сверни": "minimize_app", "закрой": "close_app"}.get(verb, "open_app")
+        return action, {"app": target}
     return None

@@ -1,2 +1,5 @@
 @echo off
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') -and $_.CommandLine -like '*mark_daemon.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+setlocal
+cd /d "%~dp0" || exit /b 1
+set "PYTHONUTF8=1"
+".venv\Scripts\python.exe" desktop_instance.py

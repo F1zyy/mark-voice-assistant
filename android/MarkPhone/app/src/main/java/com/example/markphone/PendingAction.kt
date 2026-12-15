@@ -1,30 +1,22 @@
 package com.example.markphone
 
-import android.content.Context
 import org.json.JSONObject
 
-object PendingAction {
-    private const val PREFS = "mark_pending"
-    private const val KEY = "action"
+/** Device-unlock handoff stays in this service only; process death cannot replay old requests. */
+internal class PendingAction {
+    private var action: JSONObject? = null
+    private var expiresAt = 0L
 
-    fun save(context: Context, action: JSONObject) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY, action.toString())
-            .apply()
+    fun save(value: JSONObject, now: Long) {
+        action = value
+        expiresAt = now + 60_000
     }
 
-    fun take(context: Context): JSONObject? {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY, null) ?: return null
-        prefs.edit().remove(KEY).apply()
-        return try {
-            JSONObject(raw)
-        } catch (_: Exception) {
-            null
-        }
-    }
+    fun clear() { action = null }
 
-    fun has(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null) != null
+    fun take(now: Long): JSONObject? {
+        val value = action
+        clear()
+        return value?.takeIf { now < expiresAt }
+    }
 }

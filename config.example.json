@@ -21,9 +21,9 @@
   "wake_max_seconds": 12,
   "log_file": "mark.log",
   "stream_answers": true,
-  "server_host": "0.0.0.0",
+  "server_host": "127.0.0.1",
   "server_port": 8765,
-  "server_token": "CHANGE_ME_TOKEN",
+  "server_token": "replace-with-a-unique-token",
   "skills_enabled": true,
   "screenshot_dir": "C:\\Users\\USER\\Pictures\\Mark",
   "app_index": "app_index.json",
@@ -36,8 +36,17 @@
   "path_aliases": {},
   "app_aliases": {},
   "protected_processes": [
-    "csrss.exe", "winlogon.exe", "svchost.exe", "services.exe", "lsass.exe",
-    "smss.exe", "wininit.exe", "system", "registry", "python.exe", "pythonw.exe"
+    "csrss.exe",
+    "winlogon.exe",
+    "svchost.exe",
+    "services.exe",
+    "lsass.exe",
+    "smss.exe",
+    "wininit.exe",
+    "system",
+    "registry",
+    "python.exe",
+    "pythonw.exe"
   ],
   "memory_enabled": true,
   "notes_dir": "C:\\Users\\USER\\Documents\\MarkNotes",
@@ -60,5 +69,6 @@
   "search_engine": "google",
   "browser_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   "chrome_debug_port": 9222,
-  "low_memory": false
+  "low_memory": false,
+  "allow_legacy_query_token": false
 }

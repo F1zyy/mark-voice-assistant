@@ -1,4 +1,10 @@
 @echo off
-cd /d "%~dp0"
-set PYTHONIOENCODING=utf-8
-start "" "C:\Users\Robert\AppData\Local\Programs\Python\Python312\mark_server_python.exe" "run_server_bootstrap.py"
+setlocal
+cd /d "%~dp0" || exit /b 1
+set "PYTHONUTF8=1"
+if not exist ".venv\Scripts\python.exe" (
+  echo Missing .venv - see docs\SETUP.md
+  pause
+  exit /b 1
+)
+start "" ".venv\Scripts\python.exe" "mark_server.py"

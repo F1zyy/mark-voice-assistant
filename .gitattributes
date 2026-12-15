@@ -1,0 +1,2 @@
+# Keep the bundled model vocabulary byte-identical on Windows, even with autocrlf.
+android/MarkPhone/app/src/main/assets/sherpa-stream-ru2/* -text

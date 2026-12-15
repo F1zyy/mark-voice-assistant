@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import threading
 import time
 from pathlib import Path
 
@@ -9,6 +11,7 @@ ROOT = Path(__file__).resolve().parent
 LOG = ROOT / "requests.log"
 MAX_BYTES = 5_000_000
 BACKUPS = 5
+_LOCK = threading.Lock()
 
 
 def _rotate() -> None:
@@ -37,6 +40,8 @@ def log_request(
     def clean(value: object) -> str:
         return str(value).replace("|", "/").replace("\n", " ").strip()
 
+    if os.environ.get("MARK_LOG_CONTENT") != "1":
+        text = answer = "[выключено]"
     line = " | ".join(
         [
             time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -50,9 +55,10 @@ def log_request(
         ]
     )
     try:
-        _rotate()
-        with LOG.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        with _LOCK:
+            _rotate()
+            with LOG.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
     except Exception:
         pass
 

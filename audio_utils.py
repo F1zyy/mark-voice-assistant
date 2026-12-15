@@ -127,10 +127,13 @@ class StreamingVAD:
         self.model = get_vad_model()
         self.threshold = threshold
         self.window = window
+        self.reset()
+
+    def reset(self) -> None:
         self.buffer = np.zeros(0, dtype="float32")
 
     def is_speech(self, chunk: np.ndarray) -> bool:
-        self.buffer = np.concatenate([self.buffer, chunk])[-3200:]
+        self.buffer = np.concatenate((self.buffer, chunk))[-3200:]
         usable = len(self.buffer) // self.window * self.window
         if usable < self.window:
             return False

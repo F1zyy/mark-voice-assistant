@@ -1,137 +1,192 @@
 package com.example.markphone
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
 import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.AlarmClock
+import android.provider.Settings as AndroidSettings
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
-import com.k2fsa.sherpa.onnx.OnlineModelConfig
-import com.k2fsa.sherpa.onnx.OnlineRecognizer
-import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OnlineStream
-import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.withContext
 import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import android.provider.AlarmClock
-import android.provider.Settings as AndroidSettings
-import android.view.KeyEvent
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
+/** One user-started foreground service, one native model and one microphone owner. */
 class MarkService : Service() {
     companion object {
         const val ACTION_CONNECT = "connect"
         const val ACTION_TALK = "talk"
-        const val ACTION_WAKE_TRIGGERED = "wake_triggered"
         const val ACTION_FLUSH_PENDING = "flush_pending"
-        private const val PREFS = "mark"
-        const val EXTRA_HOST = "host"
-        const val EXTRA_PORT = "port"
-        const val EXTRA_TOKEN = "token"
+        private const val ACTION_STOP = "stop"
         private const val CHANNEL_ID = "mark_channel"
-        private const val SAMPLE_RATE = 16000
-        private const val BLOCK = 3200
     }
-
-    private enum class Mode { IDLE, WAKE, TALK }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val handler = Handler(Looper.getMainLooper())
-    private var webSocket: WebSocket? = null
-    private var socketConnected = false
-    private var recognizer: OnlineRecognizer? = null
-    private var stream: OnlineStream? = null
-    private var audioRecord: AudioRecord? = null
-    private var recordJob: Job? = null
-    private var mode = Mode.IDLE
-    private var skipWake = false
-    private var shuttingDown = false
-    private var lastVoice = 0L
-    private var talkStart = 0L
-    private var asrBaseline = 0
-    private var asrText = ""
-    private var followupUntil = 0L
-    private var followupArmed = false
-    private var reconnectScheduled = false
-    private var pendingWav: ByteArray? = null
+    private var session: Job? = null
+    private val pressed = AtomicBoolean(false)
+    private val pending = PendingAction()
+    private val unlock = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT) flushPending()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
-        startForeground(1, notification("Марк включён"))
+        val channel = NotificationChannel(CHANNEL_ID, "Марк", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        ContextCompat.registerReceiver(this, unlock, IntentFilter(Intent.ACTION_USER_PRESENT),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+        // Discard any undated action stored by older releases.
+        getSharedPreferences("mark_pending", MODE_PRIVATE).edit().clear().apply()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) {
-            // Система перезапустила сервис без команды — возвращаем только детектор.
-            try {
-                startForegroundService(Intent(this, MarkWakeService::class.java))
-            } catch (_: Exception) {
-            }
+        val action = intent?.action
+        if (action == ACTION_STOP) {
+            MarkState.status.value = "Остановлен"
             stopSelf()
             return START_NOT_STICKY
         }
-        when (intent.action) {
-            ACTION_CONNECT -> connect(
-                intent.getStringExtra(EXTRA_HOST) ?: savedHost(),
-                intent.getIntExtra(EXTRA_PORT, savedPort()),
-                intent.getStringExtra(EXTRA_TOKEN) ?: savedToken()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (action == ACTION_FLUSH_PENDING) {
+            if (session?.isActive == true) flushPending() else stopSelf()
+            return START_NOT_STICKY
+        }
+        if (action != ACTION_CONNECT && action != ACTION_TALK) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (action == ACTION_TALK && session?.isActive == true) {
+            if (MarkState.listening.value) pressed.set(true)
+            return START_NOT_STICKY
+        }
+        try {
+            startForeground(1, notification("Подключаюсь…"))
+        } catch (_: SecurityException) {
+            MarkState.status.value = "Для микрофона откройте Марка и проверьте разрешения"
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val prefs = getSharedPreferences("mark", MODE_PRIVATE)
+        val request = try {
+            PhoneProtocol.request(
+                prefs.getString("host", "").orEmpty(), prefs.getInt("port", 8765),
+                prefs.getString("token", "").orEmpty()
             )
-            ACTION_WAKE_TRIGGERED -> {
-                skipWake = true
-                if (socketConnected && webSocket != null) {
-                    // Соединение уже живо: не пересоздаём WebSocket, иначе
-                    // старый onClosed запустит цикл переподключений.
-                    mode = Mode.TALK
-                    asrBaseline = 0
-                    asrText = ""
-                    lastVoice = System.currentTimeMillis()
-                    talkStart = lastVoice
-                    handler.post { notify("Слушаю... говорите") }
-                    MarkState.listening.value = true
-                    startAudioLoop()
-                } else {
-                    connect(savedHost(), savedPort(), savedToken())
-                }
+        } catch (e: IllegalArgumentException) {
+            MarkState.status.value = e.message.orEmpty()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val previous = session
+        previous?.cancel()
+        handler.removeCallbacksAndMessages(null)
+        pending.clear()
+        pressed.set(action == ACTION_TALK)
+        MarkState.active.value = true
+        MarkState.listening.value = false
+        MarkState.status.value = "Подключаюсь…"
+        MarkState.transcript.value = ""
+        MarkState.answer.value = ""
+        val shareApps = prefs.getBoolean("share_apps", false)
+        session = scope.launch {
+            previous?.join()
+            val reason = try {
+                VoiceCapture(assets).use { runSession(request, it, shareApps) }
+                return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: BadToken) {
+                "Сервер отклонил токен. Проверьте настройки"
+            } catch (_: LinkageError) {
+                "Не удалось загрузить модель распознавания"
+            } catch (_: Exception) {
+                "Ошибка звука или модели. Проверьте микрофон и перезапустите Марка"
             }
-            ACTION_FLUSH_PENDING -> flushPending()
-            ACTION_TALK -> if (mode == Mode.TALK) finishTalk() else if (mode == Mode.WAKE) startTalk()
+            withContext(Dispatchers.Main) {
+                MarkState.status.value = reason
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            val channel = NotificationChannel(CHANNEL_ID, "Марк", NotificationManager.IMPORTANCE_LOW)
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    private suspend fun runSession(request: Request, voice: VoiceCapture, shareApps: Boolean) {
+        val apps = if (shareApps) listApps() else JSONArray()
+        val hello = JSONObject().put("type", "hello").put("apps", apps)
+        val allowedPackages = (0 until apps.length()).map { apps.getJSONObject(it).getString("package") }.toSet()
+        var backoff = 1_000L
+        while (kotlin.coroutines.coroutineContext.isActive) {
+            try {
+                PhoneSocket(request).use { server ->
+                    server.open(hello)
+                    var followup = false
+                    while (kotlin.coroutines.coroutineContext.isActive) {
+                        val turn = voice.listen(
+                            followup, { pressed.getAndSet(false) },
+                            { message -> MarkState.listening.value = true; notify(message) },
+                            server::checkConnection
+                        )
+                        MarkState.listening.value = false
+                        notify("Обрабатываю…")
+                        followup = server.ask(turn) { answer ->
+                            withContext(Dispatchers.Main) {
+                                pending.clear()
+                                MarkState.transcript.value = answer.optString("transcript")
+                                MarkState.answer.value = answer.optString("text")
+                                answer.optJSONObject("action")?.let { command ->
+                                    if (PhoneProtocol.validAction(command, allowedPackages)) {
+                                        executePhoneAction(command)
+                                    } else notify("Некорректная команда телефона")
+                                }
+                            }
+                        }
+                        backoff = 1_000L
+                    }
+                }
+            } catch (_: IOException) {
+                pressed.set(false)
+                MarkState.listening.value = false
+                notify("Нет связи. Повтор через ${backoff / 1_000} с")
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(30_000)
+            }
         }
     }
 
@@ -140,7 +195,14 @@ class MarkService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Марк")
             .setContentText(text)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(PendingIntent.getActivity(this, 0,
+                Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+            .addAction(android.R.drawable.ic_media_pause, "Остановить", PendingIntent.getService(this, 0,
+                Intent(this, MarkService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE))
             .build()
 
     private fun notify(text: String) {
@@ -148,159 +210,33 @@ class MarkService : Service() {
         getSystemService(NotificationManager::class.java).notify(1, notification(text))
     }
 
-    private fun createRecognizer(): OnlineRecognizer? {
-        val model = OnlineModelConfig(
-            transducer = OnlineTransducerModelConfig(
-                encoder = "sherpa-stream-ru2/encoder.int8.onnx",
-                decoder = "sherpa-stream-ru2/decoder.onnx",
-                joiner = "sherpa-stream-ru2/joiner.int8.onnx",
-            ),
-            tokens = "sherpa-stream-ru2/tokens.txt",
-            numThreads = 2,
-            modelType = "zipformer2",
-            modelingUnit = "bpe",
-            bpeVocab = "sherpa-stream-ru2/bpe.model",
-        )
-        val config = OnlineRecognizerConfig(
-            modelConfig = model,
-            enableEndpoint = false,
-        )
-        return try {
-            OnlineRecognizer(assets, config)
-        } catch (e: Exception) {
-            handler.post { notify("Ошибка модели: ${e.message}") }
-            null
-        }
-    }
-
-    private fun connect(host: String, port: Int, token: String) {
-        saveConnection(host, port, token)
-        socketConnected = false
-        webSocket?.cancel()
-        recognizer = createRecognizer() ?: return
-        stream = recognizer!!.createStream()
-        val url = "ws://$host:$port/?token=$token"
-        notify("Подключаюсь к $host")
-        val client = OkHttpClient()
-        webSocket = client.newWebSocket(requestFor(url), object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
-                if (ws !== webSocket) return
-                reconnectScheduled = false
-                socketConnected = true
-                sendHello(ws)
-                handler.post {
-                    val now = System.currentTimeMillis()
-                    if (skipWake) {
-                        mode = Mode.TALK
-                        asrBaseline = 0
-                        asrText = ""
-                        lastVoice = now
-                        talkStart = now
-                        notify("Марк слушает. Говорите вопрос")
-                    } else {
-                        mode = Mode.WAKE
-                        notify("Марк на связи. Скажите «Марк»")
-                    }
-                    MarkState.listening.value = true
-                    startAudioLoop()
+    private fun listApps(): JSONArray {
+        val pm = packageManager
+        val array = JSONArray()
+        val launchable = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+        pm.queryIntentActivities(launchable, 0).asSequence()
+            .mapNotNull { it.activityInfo?.applicationInfo }
+            .distinctBy { it.packageName }
+            .take(200)
+            .forEach { info ->
+                val label = info.loadLabel(pm)?.toString()?.take(100)
+                if (!label.isNullOrBlank()) {
+                    array.put(JSONObject().put("label", label).put("package", info.packageName))
                 }
             }
-
-            override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                if (ws !== webSocket) return
-                pendingWav = bytes.toByteArray()
-            }
-
-            override fun onMessage(ws: WebSocket, text: String) {
-                if (ws !== webSocket) return
-                val data = JSONObject(text)
-                when (data.optString("type")) {
-                    "answer" -> {
-                        val action = data.optJSONObject("action")
-                        if (action != null) handler.post { executePhoneAction(action) }
-                        val awaiting = data.optBoolean("awaiting_reply", false)
-                        followupUntil = if (awaiting) System.currentTimeMillis() + 10_000 else 0L
-                        if (awaiting) {
-                            // Ответ мог прийти после того, как finishTalk уже увёл
-                            // сервис в режим WAKE. Возвращаем прослушивание без wake word
-                            // на время окна ответа.
-                            if (mode != Mode.TALK) {
-                                mode = Mode.TALK
-                                stream?.let { recognizer?.reset(it) }
-                                asrBaseline = 0
-                                asrText = ""
-                                lastVoice = System.currentTimeMillis()
-                                talkStart = lastVoice
-                                MarkState.listening.value = true
-                                startAudioLoop()
-                            }
-                            followupArmed = true
-                            handler.post { notify("Марк ждёт ответа...") }
-                        } else {
-                            handler.post { notify("Ответ: " + data.optString("text")) }
-                        }
-                    }
-                    "done" -> {
-                        pendingWav?.let { playWav(it) }
-                        pendingWav = null
-                        if (skipWake) {
-                            // Оставляем одно соединение и одного слушателя.
-                            skipWake = false
-                            if (followupUntil == 0L) {
-                                handler.post { notify("Марк на связи. Скажите «Марк»") }
-                            }
-                        }
-                        MarkState.listening.value = true
-                    }
-                }
-            }
-
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                if (ws !== webSocket) return
-                socketConnected = false
-                scheduleReconnect("Соединение закрыто")
-            }
-
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                if (ws !== webSocket) return
-                socketConnected = false
-                scheduleReconnect("Ошибка связи: ${t.message}")
-            }
-        })
+        return array
     }
 
-    private fun scheduleReconnect(reason: String) {
-        if (shuttingDown || reconnectScheduled) return
-        reconnectScheduled = true
-        handler.post {
-            MarkState.listening.value = false
-            notify("$reason. Переподключаюсь...")
-            handler.postDelayed({
-                reconnectScheduled = false
-                if (!shuttingDown) connect(savedHost(), savedPort(), savedToken())
-            }, 3000)
-        }
-    }
-
-    private fun sendHello(ws: WebSocket) {
-        try {
-            val pm = packageManager
-            val array = JSONArray()
-            val launchable = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
-            pm.queryIntentActivities(launchable, 0)
-                .mapNotNull { resolve ->
-                    val info = resolve.activityInfo.applicationInfo ?: return@mapNotNull null
-                    val label = info.loadLabel(pm)?.toString()
-                    if (label.isNullOrBlank()) null
-                    else JSONObject().put("label", label).put("package", info.packageName)
-                }
-                .distinctBy { it.optString("package") }
-                .take(200)
-                .forEach { array.put(it) }
-            ws.send(JSONObject().put("type", "hello").put("apps", array).toString())
-        } catch (e: Exception) {
-            notify("Не удалось собрать список приложений: ${e.message}")
-        }
+    override fun onDestroy() {
+        scope.cancel()
+        handler.removeCallbacksAndMessages(null)
+        unregisterReceiver(unlock)
+        pending.clear()
+        MarkState.listening.value = false
+        MarkState.active.value = false
+        MarkState.transcript.value = ""
+        MarkState.answer.value = ""
+        super.onDestroy()
     }
 
     private fun dispatchMediaKey(code: Int) {
@@ -315,19 +251,18 @@ class MarkService : Service() {
     }
 
     private fun flushPending() {
-        val action = PendingAction.take(this) ?: return
-        executePhoneAction(action, forceNow = true)
+        if (!isLocked()) pending.take(SystemClock.elapsedRealtime())?.let { executePhoneAction(it) }
     }
 
-    private fun executePhoneAction(action: JSONObject, forceNow: Boolean = false) {
+    private fun executePhoneAction(action: JSONObject) {
         val tool = action.optString("tool")
         val args = action.optJSONObject("arguments") ?: JSONObject()
         val needsUi = tool in setOf(
             "phone_open_app", "phone_open_settings", "phone_navigate", "phone_alarm"
         ) || (tool == "phone_music" && args.optString("action", "play") == "play")
-        if (!forceNow && isLocked() && needsUi) {
-            PendingAction.save(this, action)
-            handler.post { notify("Открою после разблокировки, сэр") }
+        if (isLocked() && needsUi) {
+            pending.save(action, SystemClock.elapsedRealtime())
+            notify("Для выполнения разблокируйте телефон в течение минуты")
             return
         }
         when (tool) {
@@ -381,11 +316,12 @@ class MarkService : Service() {
                         try {
                             startActivity(launch)
                         } catch (_: Exception) {
+                            notify("Не удалось открыть приложение")
+                            return
                         }
                         handler.postDelayed({ dispatchMediaKey(code); notify("Музыка включена") }, 1500)
                     } else {
-                        dispatchMediaKey(code)
-                        notify("Музыка включена")
+                        notify("Музыкальное приложение не установлено")
                     }
                 } else {
                     dispatchMediaKey(code)
@@ -398,9 +334,7 @@ class MarkService : Service() {
                     "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
                     else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
                 }
-                val am = getSystemService(AudioManager::class.java)
-                am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-                am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+                dispatchMediaKey(code)
                 notify("Медиа на телефоне: выполнено")
             }
             "phone_volume" -> {
@@ -409,7 +343,7 @@ class MarkService : Service() {
                 val max = am.getStreamMaxVolume(stream)
                 val current = am.getStreamVolume(stream)
                 val step = maxOf(1, max / 10)
-                val value = when (args.optString("direction", "up")) {
+                val value = when (args.getString("direction")) {
                     "down" -> current - step
                     "mute" -> 0
                     "unmute" -> max / 2
@@ -419,8 +353,8 @@ class MarkService : Service() {
                 notify("Громкость телефона: $value из $max")
             }
             "phone_alarm" -> {
-                val hour = args.optInt("hour", 7)
-                val minute = args.optInt("minute", 0)
+                val hour = args.getInt("hour")
+                val minute = args.getInt("minute")
                 val label = args.optString("label", "Марк")
                 val intent = Intent(AlarmClock.ACTION_SET_ALARM)
                     .putExtra(AlarmClock.EXTRA_HOUR, hour)
@@ -435,6 +369,10 @@ class MarkService : Service() {
                 }
             }
             "phone_torch" -> {
+                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    notify("В настройках Марка разрешите доступ к фонарику")
+                    return
+                }
                 try {
                     val manager = getSystemService(CameraManager::class.java)
                     val cameraId = manager.cameraIdList.firstOrNull { id ->
@@ -442,8 +380,8 @@ class MarkService : Service() {
                             .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
                     }
                     if (cameraId != null) {
-                        manager.setTorchMode(cameraId, args.optBoolean("on", true))
-                        notify(if (args.optBoolean("on", true)) "Фонарик включён" else "Фонарик выключен")
+                        manager.setTorchMode(cameraId, args.getBoolean("on"))
+                        notify(if (args.getBoolean("on")) "Фонарик включён" else "Фонарик выключен")
                     } else {
                         notify("Фонарик недоступен на этом телефоне")
                     }
@@ -452,16 +390,19 @@ class MarkService : Service() {
                 }
             }
             "phone_notify" -> {
+                if (!getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+                    notify("Уведомления отключены в настройках Android")
+                    return
+                }
                 val text = args.optString("text", "")
                 val manager = getSystemService(NotificationManager::class.java)
-                if (Build.VERSION.SDK_INT >= 26) {
-                    val channel = NotificationChannel("mark_notify", "Марк", NotificationManager.IMPORTANCE_DEFAULT)
-                    manager.createNotificationChannel(channel)
-                }
+                val channel = NotificationChannel("mark_notify", "Марк", NotificationManager.IMPORTANCE_DEFAULT)
+                manager.createNotificationChannel(channel)
                 val notification = NotificationCompat.Builder(this, "mark_notify")
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
                     .setContentTitle("Марк")
                     .setContentText(text)
+                    .setVisibility(NotificationCompat.VISIBILITY_SECRET)
                     .setAutoCancel(true)
                     .build()
                 manager.notify(2, notification)
@@ -486,152 +427,5 @@ class MarkService : Service() {
                 }
             }
         }
-    }
-
-    private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
-
-    private fun savedHost() = prefs().getString("host", "192.168.31.35") ?: "192.168.31.35"
-    private fun savedPort() = prefs().getInt("port", 8765)
-    private fun savedToken() = prefs().getString("token", "mark-2026") ?: "mark-2026"
-
-    private fun saveConnection(host: String, port: Int, token: String) {
-        prefs().edit()
-            .putString("host", host)
-            .putInt("port", port)
-            .putString("token", token)
-            .apply()
-    }
-
-    private fun requestFor(url: String) = Request.Builder().url(url).build()
-
-    private fun startAudioLoop() {
-        if (recordJob?.isActive == true) return
-        audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            BLOCK
-        )
-        audioRecord?.startRecording()
-        recordJob = scope.launch {
-            val shortBuffer = ShortArray(BLOCK)
-            val floatBuffer = FloatArray(BLOCK)
-            while (isActive) {
-                val read = audioRecord?.read(shortBuffer, 0, BLOCK) ?: 0
-                if (read <= 0) continue
-                when (mode) {
-                    Mode.WAKE -> {
-                        for (i in 0 until read) floatBuffer[i] = shortBuffer[i] / 32768f
-                        val samples = floatBuffer.copyOfRange(0, read)
-                        stream?.acceptWaveform(samples, SAMPLE_RATE)
-                        while (recognizer?.isReady(stream!!) == true) recognizer!!.decode(stream!!)
-                        val text = recognizer?.getResult(stream!!)?.text?.lowercase() ?: ""
-                        if (WakeMatcher.isWake(text)) {
-                            mode = Mode.TALK
-                            asrBaseline = text.length
-                            asrText = ""
-                            lastVoice = System.currentTimeMillis()
-                            talkStart = lastVoice
-                            handler.post { notify("Слушаю... говорите") }
-                        }
-                    }
-                    Mode.TALK -> {
-                        for (i in 0 until read) floatBuffer[i] = shortBuffer[i] / 32768f
-                        val samples = floatBuffer.copyOfRange(0, read)
-                        stream?.acceptWaveform(samples, SAMPLE_RATE)
-                        while (recognizer?.isReady(stream!!) == true) recognizer!!.decode(stream!!)
-                        val fullAsr = recognizer?.getResult(stream!!)?.text ?: ""
-                        if (fullAsr.length >= asrBaseline) asrText = fullAsr.substring(asrBaseline)
-
-                        val bytes = ByteArray(read * 2)
-                        var peak = 0
-                        for (i in 0 until read) {
-                            val value = shortBuffer[i].toInt()
-                            bytes[2 * i] = (value and 0xff).toByte()
-                            bytes[2 * i + 1] = ((value shr 8) and 0xff).toByte()
-                            peak = maxOf(peak, kotlin.math.abs(value))
-                        }
-                        webSocket?.send(ByteString.of(*bytes))
-                        val now = System.currentTimeMillis()
-                        if (peak > 500) {
-                            if (followupArmed) {
-                                followupArmed = false
-                                asrBaseline = fullAsr.length
-                                asrText = ""
-                                talkStart = now
-                            }
-                            lastVoice = now
-                        }
-                        if (followupArmed && now >= followupUntil) {
-                            followupUntil = 0L
-                            followupArmed = false
-                            mode = Mode.WAKE
-                            recognizer?.reset(stream!!)
-                            handler.post { notify("Марк на связи. Скажите «Марк»") }
-                        } else if (!followupArmed && (now - lastVoice > 900 || now - talkStart > 10_000)) {
-                            handler.post { finishTalk() }
-                        }
-                    }
-                    Mode.IDLE -> Unit
-                }
-            }
-        }
-    }
-
-    private fun startTalk() {
-        mode = Mode.TALK
-        MarkState.listening.value = true
-        lastVoice = System.currentTimeMillis()
-        talkStart = lastVoice
-        notify("Слушаю... говорите")
-    }
-
-    private fun finishTalk() {
-        if (mode != Mode.TALK) return
-        val followup = System.currentTimeMillis() < followupUntil
-        val payload = JSONObject()
-            .put("type", "end")
-            .put("asr_text", asrText.trim())
-            .put("followup", followup)
-        webSocket?.send(payload.toString())
-        if (!followup) {
-            followupArmed = false
-            followupUntil = 0L
-            mode = Mode.WAKE
-            MarkState.listening.value = false
-            if (!skipWake) recognizer?.reset(stream!!)
-        } else {
-            followupArmed = true
-            MarkState.listening.value = true
-        }
-        asrBaseline = 0
-        asrText = ""
-        notify(if (followup) "Слушаю ваш ответ..." else "Обрабатываю...")
-    }
-
-    private fun playWav(wav: ByteArray) {
-        if (wav.size < 44) return
-        val sampleRate = ByteBuffer.wrap(wav, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int
-        val pcm = wav.copyOfRange(44, wav.size)
-        val track = AudioTrack(
-            AudioManager.STREAM_MUSIC,
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            pcm.size,
-            AudioTrack.MODE_STATIC
-        )
-        track.write(pcm, 0, pcm.size)
-        track.play()
-    }
-
-    override fun onDestroy() {
-        recordJob?.cancel()
-        audioRecord?.release()
-        recognizer?.release()
-        socketConnected = false
-        webSocket?.cancel()
-        super.onDestroy()
     }
 }

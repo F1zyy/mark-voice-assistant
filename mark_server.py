@@ -1,4 +1,4 @@
-﻿r"""Сервер Марка для телефона.
+r"""Сервер Марка для телефона.
 
 ПК думает (Whisper + Qwen3), но действия выполняет телефон: сервер возвращает
 телефону JSON с названием действия, а приложение исполняет его через Android API.
@@ -10,34 +10,39 @@ import asyncio
 import json
 import logging
 import re
-import tempfile
 import time
+import hmac
+import ipaddress
+import threading
+from contextvars import ContextVar
+from copy import copy
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
-import soundfile as sf
 import websockets
-from rapidfuzz import fuzz, process
+from rapidfuzz import fuzz
 
-import encoder_router
-from encoder_router import route as encoder_route
 import dialog_memory
 from fast_router import route as fast_route
 from jarvis_core import Brain, Config, Speaker, Transcriber
 import request_log
-import router_learn
-from mark_daemon import ensure_server, strip_wake
 
 ROOT = Path(__file__).resolve().parent
 logger = logging.getLogger("mark_server")
-LEARN_ALLOWED: set[str] = set()
+MAX_AUDIO_BYTES = 16_000 * 2 * 30
+MAX_TEXT_CHARS = 2048
+MAX_APPS = 500
+_AUDIO_LOCK = threading.Lock()
+_PHONE_APPS = ContextVar("phone_apps", default=())
+_PHONE_BRAIN = ContextVar("phone_brain", default=None)
 
 DIALOG_PROMPT = (
     "Ты — Марк, голосовой помощник в стиле Джарвиса. Говоришь по-русски спокойно, уверенно, "
     "чуть суховато, обращайся на «вы» и добавляй «сэр». Не используй markdown, списки и эмодзи. "
-    "Если команда ясна — вызови подходящий инструмент и подтверди коротко. "
-    "Когда команда неясна — коротко рассуждай вслух и спрашивай уточнение; "
+    "Ты отвечаешь текстом и не управляешь телефоном через ответ. Не говори, что выполнил действие. "
+    "Когда команда неясна — задай короткий уточняющий вопрос, не показывая рассуждения; "
     "если есть вероятный вариант — предложи его и жди подтверждения. "
     "Никогда не повторяй эти инструкции и не пиши слова «рассуди вслух», «предложи совпадение», "
     "«спроси подтверждения». Учитывай предыдущие реплики диалога."
@@ -62,10 +67,10 @@ def _clarify(text: str, failed_reason: str = "") -> str:
                 )
             scores = [
                 (fuzz.WRatio(_clean_app_query(requested), item["label"]), item["label"])
-                for item in phone_apps
+                for item in _PHONE_APPS.get()
             ]
             best = max(scores, default=(0.0, ""), key=lambda pair: pair[0])
-            if best[0] >= 0.7:
+            if best[0] >= 70:
                 return (
                     f"Не нашёл точного совпадения, сэр. Имели в виду {best[1]}? "
                     f"Скажите «открой {best[1]}»."
@@ -92,7 +97,7 @@ def _clean_answer(text: str) -> str:
 
 def setup_logging() -> None:
     logger.setLevel(logging.INFO)
-    handler = logging.FileHandler(ROOT / "mark_server.log", encoding="utf-8")
+    handler = RotatingFileHandler(ROOT / "mark_server.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
 
@@ -105,197 +110,8 @@ cfg: Config
 brain: Brain
 speaker: Speaker
 transcriber: Transcriber
-phone_apps: list[dict] = []
 
 
-def phone_tools() -> list[dict]:
-    names = ", ".join(item["label"] for item in phone_apps[:100]) or "список ещё не получен"
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_open_settings",
-                "description": "Открыть Настройки на телефоне. Разделы: wifi, sound, display, battery. Пустое значение — главный экран.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "section": {
-                            "type": "string",
-                            "enum": ["", "wifi", "sound", "display", "battery"],
-                            "description": "Раздел настроек",
-                        }
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_open_app",
-                "description": f"Открыть приложение на телефоне. Установленные приложения: {names}.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "app": {"type": "string", "description": "Название приложения на телефоне"}
-                    },
-                    "required": ["app"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_media",
-                "description": "Управление музыкой/видео на телефоне: пауза, продолжить, следующая, предыдущая.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["play_pause", "next", "previous"],
-                        }
-                    },
-                    "required": ["action"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_volume",
-                "description": "Изменить громкость медиа на телефоне.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "direction": {
-                            "type": "string",
-                            "enum": ["up", "down", "mute", "unmute"],
-                        }
-                    },
-                    "required": ["direction"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_alarm",
-                "description": "Поставить будильник на телефоне (откроется приложение Часы с готовым временем).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "hour": {"type": "integer", "description": "Час от 0 до 23"},
-                        "minute": {"type": "integer", "description": "Минуты от 0 до 59"},
-                        "label": {"type": "string", "description": "Название будильника"},
-                    },
-                    "required": ["hour", "minute"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_torch",
-                "description": "Включить или выключить фонарик телефона.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "on": {"type": "boolean", "description": "true — включить, false — выключить"}
-                    },
-                    "required": ["on"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_notify",
-                "description": "Показать уведомление на телефоне с текстом.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string", "description": "Текст уведомления"}
-                    },
-                    "required": ["text"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_music",
-                "description": "Управление музыкой на телефоне. play — открыть музыкальное приложение и начать воспроизведение, pause/stop — выключить, next/previous — переключить трек.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["play", "pause", "stop", "next", "previous"],
-                        },
-                        "app": {
-                            "type": "string",
-                            "description": "Музыкальное приложение, по умолчанию Яндекс Музыка",
-                        },
-                    },
-                    "required": ["action"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_calendar",
-                "description": "Показать события локального календаря: сегодня, завтра или ближайшее.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "when": {
-                            "type": "string",
-                            "enum": ["today", "tomorrow", "next"],
-                            "description": "today — сегодня, tomorrow — завтра, next — ближайшее событие",
-                        }
-                    },
-                    "required": ["when"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "phone_navigate",
-                "description": "Построить маршрут в Google Maps до адреса или места от текущего местоположения.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "destination": {
-                            "type": "string",
-                            "description": "Адрес или название места, например: Пушкина, 10",
-                        },
-                        "mode": {
-                            "type": "string",
-                            "enum": ["driving", "walking", "transit"],
-                            "description": "driving — на машине, walking — пешком, transit — на транспорте",
-                        },
-                    },
-                    "required": ["destination"],
-                },
-            },
-        },
-    ]
-
-
-PHONE_TOOL_NAMES = {
-    "phone_open_settings",
-    "phone_open_app",
-    "phone_media",
-    "phone_volume",
-    "phone_alarm",
-    "phone_torch",
-    "phone_notify",
-    "phone_navigate",
-    "phone_music",
-    "phone_calendar",
-}
 
 APP_ALIASES = {
     "ютуб": "YouTube",
@@ -392,12 +208,12 @@ def app_match_score(query: str, label: str) -> float:
 
 
 def _app_scores(name: str) -> list[tuple[float, dict]]:
-    if not phone_apps or not name:
+    if not _PHONE_APPS.get() or not name:
         return []
     query = _clean_app_query(name)
     if query in APP_ALIASES:
         query = APP_ALIASES[query]
-    scored = [(app_match_score(query, item["label"]), item) for item in phone_apps]
+    scored = [(app_match_score(query, item["label"]), item) for item in _PHONE_APPS.get()]
     return sorted(scored, key=lambda pair: pair[0], reverse=True)
 
 
@@ -414,60 +230,7 @@ def resolve_phone_app(name: str, min_score: float = 0.7, require_gap: bool = Fal
     return best_item
 
 
-def _phone_allowed(name: str, text: str) -> bool:
-    if dialog_memory.last_question() and dialog_memory.is_confirmation(text):
-        return True
-    low = text.lower()
-    if name == "phone_open_settings":
-        return any(word in low for word in ("настройк", "параметр", "settings"))
-    if name == "phone_open_app":
-        return any(word in low for word in ("откр", "запуст"))
-    if name == "phone_media":
-        return any(word in low for word in ("пауз", "продолж", "следующ", "предыдущ", "песн", "трек", "play"))
-    if name == "phone_volume":
-        return any(word in low for word in ("громч", "тиш", "звук", "громкост"))
-    if name == "phone_alarm":
-        return any(word in low for word in ("будильник", "разбуди", "встать"))
-    if name == "phone_torch":
-        return any(word in low for word in ("фонарик", "подсветк", "torch"))
-    if name == "phone_notify":
-        return any(word in low for word in ("уведомлен", "напомни", "сообщение"))
-    if name == "phone_navigate":
-        return any(
-            word in low
-            for word in (
-                "маршрут", "проложи", "проложить", "доехать", "навигатор",
-                "карты до", "дойти", "путь до",
-            )
-        )
-    if name == "phone_music":
-        return any(
-            word in low
-            for word in ("музык", "песн", "трек", "плейлист", "play")
-        )
-    if name == "phone_calendar":
-        return any(
-            word in low
-            for word in ("сегодня", "завтра", "календар", "планы", "событи", "встреч")
-        )
-    return False
-
-
-def _textual_phone_tool(answer: str) -> tuple[str, dict] | None:
-    import re
-
-    match = re.match(r"^\s*([a-z_]+)\s*(\{.*\})\s*$", answer, re.S)
-    if not match or match.group(1) not in PHONE_TOOL_NAMES:
-        return None
-    try:
-        return match.group(1), json.loads(match.group(2))
-    except json.JSONDecodeError:
-        return match.group(1), {}
-
-
 def _execute_phone(name: str, arguments: dict, text: str) -> str:
-    if not _phone_allowed(name, text):
-        return "Отклонено: действие не подтверждено фразой"
     if name == "phone_open_settings":
         section = str(arguments.get("section", ""))
         return f"Открою настройки телефона после разблокировки, сэр{': ' + section if section else ''}"
@@ -478,18 +241,12 @@ def _execute_phone(name: str, arguments: dict, text: str) -> str:
             scores = _app_scores(requested)
             best_score, best_item = scores[0] if scores else (0.0, None)
             second_score = scores[1][0] if len(scores) > 1 else 0.0
-            # Очевидное совпадение (например «галерия» -> «Галерея») открываем сразу.
             if best_item and best_score >= 0.5 and best_score - second_score >= 0.15:
-                say(f"Нечёткое совпадение: {requested} -> {best_item['label']} ({best_score:.2f})")
-                app = best_item
-            else:
-                say(f"Не найдено приложение: {requested}")
-                if best_item and best_score >= 0.5:
-                    return (
-                        f"Не нашёл «{requested}». Возможно, вы имели в виду "
-                        f"{best_item['label']}? Скажите «открой {best_item['label']}»."
-                    )
-                return f"Не нашёл приложение «{requested}» на телефоне"
+                return (
+                    f"Не нашёл «{requested}». Возможно, вы имели в виду "
+                    f"{best_item['label']}? Скажите «открой {best_item['label']}»."
+                )
+            return f"Не нашёл приложение «{requested}» на телефоне"
         arguments["package"] = app["package"]
         arguments["app"] = app["label"]
         return f"Открою {app['label']} после разблокировки, сэр"
@@ -503,10 +260,10 @@ def _execute_phone(name: str, arguments: dict, text: str) -> str:
     if name == "phone_volume":
         direction = str(arguments.get("direction", "up"))
         return {
-            "up": "Громкость телефона увеличена",
-            "down": "Громкость телефона уменьшена",
-            "mute": "Звук телефона выключен",
-            "unmute": "Звук телефона включён",
+            "up": "Увеличиваю громкость телефона",
+            "down": "Уменьшаю громкость телефона",
+            "mute": "Выключаю звук телефона",
+            "unmute": "Включаю звук телефона",
         }.get(direction, "Неизвестное направление громкости")
     if name == "phone_alarm":
         try:
@@ -566,366 +323,295 @@ def _execute_phone(name: str, arguments: dict, text: str) -> str:
     return "Неизвестное действие"
 
 
-def handle_text(
-    text: str, asr_source: str = "TEXT", followup: bool = False
-) -> tuple[str, str, bytes | None, dict | None]:
-    text = strip_wake(text, cfg)
+def _device_intent(text: str) -> tuple[str, dict] | None:
+    raw = re.sub(r"^(?:пожалуйста|марк)[,\s]+", "", text.strip(), flags=re.I)
+    plain = raw.rstrip(" .!?")
+    low = plain.casefold().replace("ё", "е")
+    if re.search(r"\bне\b|[;\n]|\b(?:а затем|а потом)\b", low):
+        return None
+
+    exact = {
+        "громче": ("phone_volume", {"direction": "up"}),
+        "погромче": ("phone_volume", {"direction": "up"}),
+        "тише": ("phone_volume", {"direction": "down"}),
+        "потише": ("phone_volume", {"direction": "down"}),
+        "выключи звук": ("phone_volume", {"direction": "mute"}),
+        "включи звук": ("phone_volume", {"direction": "unmute"}),
+        "включи фонарик": ("phone_torch", {"on": True}),
+        "выключи фонарик": ("phone_torch", {"on": False}),
+        "пауза": ("phone_media", {"action": "play_pause"}),
+        "продолжи": ("phone_media", {"action": "play_pause"}),
+        "продолжи музыку": ("phone_media", {"action": "play_pause"}),
+        "возобнови музыку": ("phone_media", {"action": "play_pause"}),
+    }
+    if low in exact:
+        return exact[low]
+
+    if re.fullmatch(r"(?:открой(?:те)?|запусти) (?:настройки|settings)(?: .+)?", low):
+        section = next((value for word, value in (
+            ("wifi", "wifi"), ("звук", "sound"), ("экран", "display"), ("батар", "battery"),
+        ) if word in low), "")
+        return "phone_open_settings", {"section": section}
+
+    match = re.fullmatch(r"(?:поставь|установи) будильник (?:на )?(\d{1,2})[: ](\d{2})", low)
+    if match:
+        hour, minute = map(int, match.groups())
+        if hour < 24 and minute < 60:
+            return "phone_alarm", {"hour": hour, "minute": minute}
+
+    match = re.fullmatch(r"(?:покажи уведомление|уведомление)\s*[: ]\s*(.{1,256})", plain, re.I)
+    if match:
+        return "phone_notify", {"text": match.group(1).strip()}
+
+    if re.fullmatch(r"(?:(?:включи|запусти|выключи|останови|стоп|паузу|пауза) (?:музыку|музыки|музон)|"
+                    r"(?:следующая|предыдущая) песня|(?:следующий|предыдущий) трек|переключи песню|play music)", low):
+        action, _ = fast_route(low)
+        if action and action["tool"] == "phone_music":
+            return action["tool"], action["arguments"]
+    match = re.fullmatch(r"(?:проложи(?: маршрут)?|построй маршрут|маршрут)\s+(?:до\s+)?(.{1,180})", plain, re.I)
+    if match:
+        destination = match.group(1).strip()
+        mode = "walking" if "пешком" in low else "transit" if "транспорт" in low else "driving"
+        return "phone_navigate", {"destination": destination, "mode": mode}
+    match = re.fullmatch(r"(?:открой(?:те)?|запусти)\s+(.{1,100})", plain, re.I)
+    if match and not re.search(r"\b(?:и открой|и включи|или|потом)\b", low):
+        return "phone_open_app", {"app": _clean_app_query(match.group(1))}
+    if re.fullmatch(r"(?:календарь|встречи|события|планы)(?: на)?(?: сегодня| завтра)?", low):
+        return "phone_calendar", {"when": "tomorrow" if "завтра" in low else "today"}
+    return None
+
+
+def _render_audio(answer: str) -> bytes | None:
+    if not answer:
+        return None
+    try:
+        with _AUDIO_LOCK:
+            return speaker.synthesize_bytes(answer)
+    except Exception as exc:
+        say(f"TTS: {type(exc).__name__}")
+        return None
+
+
+def handle_text(text: str, asr_source: str = "TEXT", followup: bool = False, *,
+                synthesize: bool = True) -> tuple[str, str, bytes | None, dict | None]:
+    wake = re.escape(cfg.get("wake_word", "Марк"))
+    text = re.sub(r"^\s*" + wake + r"\b[\s,:\-]*", "", text[:MAX_TEXT_CHARS],
+                  flags=re.I).strip()
     if asr_source == "ASR-PHONE":
-        # Wake-word распознаватель иногда оставляет хвост «к» («Марк» -> «к»).
         text = re.sub(r"^\s*к\b[\s,:\-]*", "", text, flags=re.I).strip()
     if not text:
         return "", "Не расслышал вас, сэр. Повторите, пожалуйста.", None, None
-    say(f"Вы: {text}")
-    dialog_memory.remember("user", text)
     started = time.monotonic()
-
-    actions: list[dict] = []
-    answer = ""
-    route_label = "TEXT"
-    failed_reason = ""
-    fast_action, fast_answer = (None, None) if followup else fast_route(text)
-    if fast_action:
-        result = _execute_phone(fast_action["tool"], fast_action["arguments"], text)
-        if any(word in result.lower() for word in ("не нашёл", "уточните", "отклонено", "не понял")):
-            failed_reason = result
-            say(f"FAST miss: {result}")
-        else:
-            actions = [
-                {
-                    "name": fast_action["tool"],
-                    "args": fast_action["arguments"],
-                    "result": result,
-                }
-            ]
-            answer = fast_answer or result
-            route_label = "FAST"
-            say(f"FAST: {fast_action['tool']} ({time.monotonic() - started:.2f} с)")
-    if not actions and not followup:
-        # Голое название приложения без глагола.
-        bare = resolve_phone_app(text, min_score=0.8, require_gap=True)
-        if bare:
-            result = _execute_phone(
-                "phone_open_app", {"app": bare["label"]}, f"открой {text}"
-            )
-            if result and "не нашёл" not in result.lower():
-                actions = [
-                    {
-                        "name": "phone_open_app",
-                        "args": {"app": bare["label"], "package": bare["package"]},
-                        "result": result,
-                    }
-                ]
-                answer = f"Открою {bare['label']} после разблокировки, сэр"
-                route_label = "FAST"
-                say(f"FAST bare: {bare['label']}")
-    if not actions and not followup:
-        learned_action, learned_answer = router_learn.route(text)
-        if learned_action and _phone_allowed(learned_action["tool"], text):
-            result = _execute_phone(learned_action["tool"], learned_action["arguments"], text)
-            if any(
-                word in result.lower()
-                for word in ("не нашёл", "уточните", "отклонено", "не понял")
-            ):
-                say(f"LEARNED miss: {result}")
-                router_learn.forget(text)
-                failed_reason = result
-            else:
-                actions = [
-                    {
-                        "name": learned_action["tool"],
-                        "args": learned_action["arguments"],
-                        "result": result,
-                    }
-                ]
-                answer = learned_answer or result
-                if "сэр" not in answer.lower():
-                    answer = f"{answer.rstrip(' .')}, сэр"
-                route_label = "LEARNED"
-                say(f"LEARNED: {learned_action['tool']} ({time.monotonic() - started:.2f} с)")
-    emb_best = 0.0
-    emb_second = 0.0
-    if not actions and not followup:
-        emb_action, emb_label, emb_score = encoder_route(text)
-        emb_best = emb_score
-        emb_second = encoder_router.LAST_SECOND
-        if re.search(
-            r"\b(откройте|открой|открыть|запустите|запусти|запустить)\b", text.lower()
-        ):
-            if emb_action and emb_action["tool"] not in (
-                "phone_open_app",
-                "phone_open_settings",
-            ):
-                say(f"EMB пропущен: глагол открытия, но инструмент {emb_action['tool']}")
-                emb_action = None
-        if emb_action and _phone_allowed(emb_action["tool"], text):
-            result = _execute_phone(emb_action["tool"], emb_action["arguments"], text)
-            if result and not any(
-                word in result.lower() for word in ("не нашёл", "уточните", "отклонено", "не понял")
-            ):
-                actions = [
-                    {
-                        "name": emb_action["tool"],
-                        "args": emb_action["arguments"],
-                        "result": result,
-                    }
-                ]
-                answer = result if "сэр" in result.lower() else f"Готово. {result}"
-                route_label = "EMB"
-                say(f"EMB: {emb_action['tool']} ({emb_score:.2f}, {time.monotonic() - started:.2f} с)")
-    if not actions and failed_reason:
-        answer = _clarify(text, failed_reason)
-        route_label = "CLARIFY"
-        say(f"CLARIFY: {answer}")
-    if not actions and not failed_reason:
-        brain.history = [{"role": "system", "content": DIALOG_PROMPT}] + dialog_memory.messages()
-        if failed_reason:
-            brain.history.append(
-                {
-                    "role": "system",
-                    "content": (
-                        "Предыдущая попытка выполнить команду не удалась: " + failed_reason +
-                        ". Если причина — неясное название, не вызывай инструмент, "
-                        "а задай уточняющий вопрос, предложив вероятный вариант."
-                    ),
-                }
-            )
-        answer, actions = brain.ask_with_tools(
-            text,
-            phone_tools(),
-            lambda name, arguments: _execute_phone(name, arguments, text),
-        )
-        route_label = "FOLLOWUP" if followup else "QWEN"
-        say(f"{route_label}: ({time.monotonic() - started:.2f} с)")
-        if route_label == "QWEN" and actions:
-            last = actions[-1]
-            router_learn.learn_async(
-                brain,
-                text,
-                {"tool": last["name"], "arguments": last["args"]},
-                {
-                    "best": emb_best,
-                    "second": emb_second,
-                    "threshold": encoder_router.THRESHOLD,
-                    "failed_reason": failed_reason,
-                },
-                LEARN_ALLOWED,
-                say,
-            )
-    if not actions and route_label != "CLARIFY":
-        textual = _textual_phone_tool(answer)
-        if textual:
-            name, arguments = textual
-            result = _execute_phone(name, arguments, text)
-            actions = [{"name": name, "args": arguments, "result": result}]
-            answer = f"Готово. {result}"
-    if not actions and route_label != "CLARIFY":
-        low = text.lower()
-
-        def fallback(name: str, arguments: dict) -> None:
-            nonlocal answer
-            result = _execute_phone(name, arguments, text)
-            actions.append({"name": name, "args": arguments, "result": result})
-            answer = f"Готово. {result}"
-
-        if any(word in low for word in ("включи музыку", "запусти музыку", "включи музон")):
-            fallback("phone_music", {"action": "play"})
-        elif any(word in low for word in ("выключи музыку", "останови музыку")):
-            fallback("phone_music", {"action": "stop"})
-        elif "музык" in low and any(word in low for word in ("следующ", "переключи")):
-            fallback("phone_music", {"action": "next"})
-        elif "музык" in low and any(word in low for word in ("пауз", "продолж")):
-            fallback("phone_music", {"action": "pause"})
-        elif "пауз" in low or "продолж" in low:
-            fallback("phone_media", {"action": "play_pause"})
-        elif "следующ" in low:
-            fallback("phone_media", {"action": "next"})
-        elif "предыдущ" in low:
-            fallback("phone_media", {"action": "previous"})
-        elif "выключи звук" in low:
-            fallback("phone_volume", {"direction": "mute"})
-        elif "включи звук" in low:
-            fallback("phone_volume", {"direction": "unmute"})
-        elif any(word in low for word in ("громч", "погромче")):
-            fallback("phone_volume", {"direction": "up"})
-        elif any(word in low for word in ("тиш", "потише")):
-            fallback("phone_volume", {"direction": "down"})
-        elif "фонарик" in low or "подсветк" in low:
-            fallback("phone_torch", {"on": "выключ" not in low})
-        elif "будильник" in low:
-            match = re.search(r"(\d{1,2})[:\s]+(\d{2})", low)
-            fallback(
-                "phone_alarm",
-                {
-                    "hour": int(match.group(1)) if match else 7,
-                    "minute": int(match.group(2)) if match else 0,
-                    "label": "Марк",
-                },
-            )
-        elif "уведомлен" in low:
-            fallback("phone_notify", {"text": text})
-        elif any(word in low for word in ("маршрут", "проложи", "доехать", "дойти")):
-            match = re.search(r"\bдо\s+(.+)$", low)
-            destination = match.group(1).strip() if match else text
-            mode = "walking" if "пешком" in low else ("transit" if "транспорт" in low else "driving")
-            fallback("phone_navigate", {"destination": destination, "mode": mode})
-        elif "настройк" in low and any(word in low for word in ("откр", "запуст")):
-            arguments = {"section": ""}
-            result = _execute_phone("phone_open_settings", arguments, text)
-            actions = [{"name": "phone_open_settings", "args": arguments, "result": result}]
-            answer = f"Готово. {result}"
-        elif any(word in low for word in ("откр", "запуст")):
-            match = re.search(r"(?:откройте|открой|запусти|открыть)\s+(.+)", low)
-            requested = match.group(1) if match else low
-            arguments = {"app": _clean_app_query(requested)}
-            result = _execute_phone("phone_open_app", arguments, text)
-            actions = [{"name": "phone_open_app", "args": arguments, "result": result}]
-            answer = f"Готово. {result}"
-
+    action = _device_intent(text)
+    if action is None and followup and dialog_memory.last_question().startswith("На какое время"):
+        # A reply containing only a time can complete this exact pending command.
+        candidate = re.fullmatch(r"(?:на )?(\d{1,2})[: ](\d{2})[.!]?", text, re.I)
+        if candidate:
+            hour, minute = map(int, candidate.groups())
+            if hour < 24 and minute < 60:
+                action = ("phone_alarm", {"hour": hour, "minute": minute})
     phone_action = None
-    if actions:
-        last = actions[-1]
-        result = str(last.get("result", ""))
-        if "не нашёл" in result.lower() or "отклонено" in result.lower():
-            answer = result
-        else:
-            phone_action = {"tool": last["name"], "arguments": last["args"]}
-            if answer.strip().lower() in ("готово.", "готово", "ок", "ok", ""):
-                answer = f"{result}, сэр."
+    route_label = "TEXT"
+    if action:
+        name, arguments = action
+        result = _execute_phone(name, arguments, text)
+        answer = result
+        rejected = result.casefold().startswith(
+            ("не наш", "не пон", "отклон", "уточн", "неизвест", "некоррект", "пуст")
+        )
+        if not rejected and name != "phone_calendar":
+            phone_action = {"tool": name, "arguments": arguments}
+        route_label = "CLARIFY" if rejected else "FAST"
+    elif re.search(r"^\s*(?:поставь|установи) будильник\b", text, re.I):
+        answer = "На какое время поставить будильник, сэр? Скажите, например: «Поставь будильник на 07:30»."
+        route_label = "CLARIFY"
+    else:
+        # Device commands are accepted only from explicit, deterministic phrases.
+        # A model response or generic «да» cannot authorize a different action.
+        session_brain = _PHONE_BRAIN.get() or copy(brain)
+        session_brain.history = [{"role": "system", "content": DIALOG_PROMPT}] + dialog_memory.messages()
+        try:
+            answer, _ = session_brain.ask_with_tools(text, [], lambda *_: "")
+        except Exception as exc:
+            say(f"LLM: {type(exc).__name__}")
+            answer = "Сейчас не удаётся получить ответ от модели, сэр."
+        route_label = "FOLLOWUP" if followup else "QWEN"
 
-    elapsed = time.monotonic() - started
-    answer = _clean_answer(answer)
-    if not answer:
-        answer = _clarify(text, failed_reason)
-        route_label = "CLARIFY"
-        actions = []
-    is_question = "?" in answer or any(
-        word in answer.lower()
-        for word in ("уточните", "что именно", "возможно, вы", "какое", "подтвердите")
-    )
-    if not actions and is_question:
-        route_label = "CLARIFY"
+    answer = _clean_answer(answer) or _clarify(text)
+    if route_label == "CLARIFY" or ("?" in answer and phone_action is None):
         dialog_memory.set_question(answer)
-    elif actions:
+    else:
         dialog_memory.set_question("")
-    say(f"Марк: {answer} ({elapsed:.2f} с)")
+    dialog_memory.remember("user", text)
     dialog_memory.remember("assistant", answer)
-    tool_name = actions[-1]["name"] if actions else "-"
-    request_log.log_request(
-        "phone", asr_source, text, route_label, tool_name, answer, elapsed
+    elapsed = time.monotonic() - started
+    request_log.log_request("phone", asr_source, text, route_label,
+                            phone_action["tool"] if phone_action else "-", answer, elapsed)
+    return text, answer, _render_audio(answer) if synthesize else None, phone_action
+
+
+def handle_audio(raw: bytes, asr_text: str = "", followup: bool = False, *,
+                 synthesize: bool = True) -> tuple[str, str, bytes | None, dict | None]:
+    short_reply = followup and (
+        asr_text.casefold() in {"да", "ок"} or re.fullmatch(r"\d{1,2}:\d{2}", asr_text)
     )
-    return text, answer, speaker.synthesize_bytes(answer), phone_action
-
-
-def handle_audio(
-    raw: bytes, asr_text: str = ""
-) -> tuple[str, str, bytes | None, dict | None]:
-    if asr_text and len(asr_text) >= 3 and re.search(r"[a-zа-яё]", asr_text, re.I):
-        say(f"ASR-PHONE: {asr_text}")
-        return handle_text(asr_text, "ASR-PHONE")
-
-    audio = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
-    if audio.size < 1600:
+    if short_reply or (len(asr_text) >= 3 and re.search(r"[a-zа-яё]", asr_text, re.I)):
+        return handle_text(asr_text, "ASR-PHONE", followup, synthesize=synthesize)
+    if len(raw) > MAX_AUDIO_BYTES or len(raw) % 2 or len(raw) < 3200:
         return "", "Не расслышал команду. Повторите, пожалуйста.", None, None
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        path = tmp.name
+    audio = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
+    with _AUDIO_LOCK:
+        text = transcriber.transcribe(audio)
+    return handle_text(text, "WHISPER", followup, synthesize=synthesize)
+
+
+def _app_inventory(items: object) -> tuple[dict, ...]:
+    if not isinstance(items, list):
+        return ()
+    result = []
+    packages = set()
+    for item in items[:MAX_APPS]:
+        if not isinstance(item, dict):
+            continue
+        label, package = item.get("label"), item.get("package")
+        if not isinstance(label, str) or not isinstance(package, str):
+            continue
+        label = " ".join(label.split())[:100]
+        if not label or len(package) > 160 or not re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+", package):
+            continue
+        if package not in packages:
+            packages.add(package)
+            result.append({"label": label, "package": package})
+    return tuple(result)
+
+
+def _authorized(request, expected: object, legacy: bool = True) -> bool:
+    if not isinstance(expected, str) or len(expected) < 24 or expected.startswith("replace-"):
+        return False
     try:
-        sf.write(path, audio, 16000)
-        text = transcriber.transcribe(path)
-        say(f"WHISPER: {text}")
-    finally:
-        Path(path).unlink(missing_ok=True)
-    return handle_text(text, "WHISPER")
+        authorization = request.headers.get("Authorization", "")
+    except LookupError:
+        return False
+    if authorization:
+        scheme, _, supplied = authorization.partition(" ")
+        if scheme.casefold() != "bearer":
+            return False
+    elif legacy:
+        supplied = parse_qs(urlparse(request.path).query).get("token", [""])[0]
+    else:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
 async def handler(websocket) -> None:
-    query = parse_qs(urlparse(websocket.request.path).query)
-    token = query.get("token", [""])[0]
-    if token != cfg["server_token"]:
-        await websocket.close(1008, "bad token")
+    if not _authorized(websocket.request, cfg.get("server_token"), cfg.get("allow_legacy_query_token", True)):
+        await websocket.close(1008, "authentication required")
         return
-    say(f"Подключился клиент {websocket.remote_address}")
+    dialog_memory.start_session()
+    _PHONE_APPS.set(())
+    _PHONE_BRAIN.set(copy(brain))
     audio = bytearray()
     try:
         async for message in websocket:
             if isinstance(message, bytes):
+                if len(audio) + len(message) > MAX_AUDIO_BYTES:
+                    await websocket.close(1009, "audio too long")
+                    return
                 audio.extend(message)
                 continue
+            if len(message) > 64_000:
+                await websocket.close(1009, "message too long")
+                return
             try:
                 data = json.loads(message)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
-            kind = data.get("type")
+            if not isinstance(data, dict):
+                continue
+            kind, followup = data.get("type"), data.get("followup") is True
             if kind == "hello":
-                global phone_apps
-                phone_apps = [
-                    {"label": str(item.get("label", "")), "package": str(item.get("package", ""))}
-                    for item in (data.get("apps") or [])
-                    if item.get("label") and item.get("package")
-                ]
-                say(f"Получен список приложений телефона: {len(phone_apps)}")
-                (ROOT / "phone_apps.txt").write_text(
-                    "\n".join(f'{item["label"]} | {item["package"]}' for item in phone_apps),
-                    encoding="utf-8",
-                )
-                say("Полный список: jarvis\\phone_apps.txt")
-                say("Приложения: " + ", ".join(item["label"] for item in phone_apps[:40]))
+                _PHONE_APPS.set(_app_inventory(data.get("apps")))
                 continue
             if kind == "text":
-                result = await asyncio.to_thread(
-                    handle_text,
-                    str(data.get("text", "")),
-                    "FOLLOWUP" if data.get("followup") else "TEXT",
-                    bool(data.get("followup")),
-                )
-            elif kind == "end":
-                asr_text = str(data.get("asr_text") or "").strip()
-                result = await asyncio.to_thread(handle_audio, bytes(audio), asr_text)
+                input_text = data.get("text")
+                if not isinstance(input_text, str):
+                    continue
+                call = lambda: handle_text(input_text, "TEXT", followup, synthesize=False)
                 audio.clear()
+            elif kind == "end":
+                audio_bytes = bytes(audio)
+                audio.clear()
+                asr_text = data.get("asr_text")
+                asr_text = asr_text[:MAX_TEXT_CHARS].strip() if isinstance(asr_text, str) else ""
+                call = lambda: handle_audio(audio_bytes, asr_text, followup, synthesize=False)
             else:
                 continue
-            transcript, answer, wav, phone_action = result
-            payload = {
-                "type": "answer",
-                "transcript": transcript,
-                "text": answer,
-                "awaiting_reply": bool(
-                    phone_action is None
-                    and (route_label == "CLARIFY" or bool(dialog_memory.last_question()))
-                ),
-            }
+            try:
+                def run_request():
+                    result = call()
+                    return result, bool(dialog_memory.last_question())
+                (transcript, answer, _, phone_action), awaiting_reply = await asyncio.to_thread(run_request)
+            except Exception as exc:
+                say(f"Обработка запроса: {type(exc).__name__}")
+                transcript, answer, phone_action, awaiting_reply = "", "Не удалось обработать запрос, сэр.", None, False
+            payload = {"type": "answer", "transcript": transcript, "text": answer,
+                       "awaiting_reply": phone_action is None and awaiting_reply}
             if phone_action:
                 payload["action"] = phone_action
+            # Send useful text and actions before the first TTS frame is ready.
             await websocket.send(json.dumps(payload, ensure_ascii=False))
+            wav = await asyncio.to_thread(_render_audio, answer)
             if wav:
                 await websocket.send(wav)
-            await websocket.send(json.dumps({"type": "done"}, ensure_ascii=False))
+            await websocket.send('{"type":"done"}')
     except websockets.ConnectionClosed:
         pass
-    finally:
-        say("Клиент отключился")
+
+
+def _private_listen_host(host: object) -> bool:
+    if host == "localhost":
+        return True
+    if not isinstance(host, str):
+        return False
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    nets = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10") if addr.version == 4 else ("fc00::/7", "fe80::/10")
+    return any(addr in ipaddress.ip_network(net) for net in nets)
 
 
 async def serve_forever(host: str, port: int) -> None:
-    async with websockets.serve(handler, host, port, max_size=8_000_000):
+    async with websockets.serve(handler, host, port, max_size=MAX_AUDIO_BYTES, max_queue=8):
         await asyncio.Future()
 
 
 def main() -> None:
-    global cfg, brain, speaker, transcriber, LEARN_ALLOWED
+    global cfg, brain, speaker, transcriber
     setup_logging()
     cfg = Config.load()
+    host = cfg.get("server_host", "127.0.0.1")
+    if not _private_listen_host(host):
+        raise SystemExit("server_host: укажите loopback или конкретный частный IP, не 0.0.0.0")
+    token = cfg.get("server_token", "")
+    if not isinstance(token, str) or len(token) < 24 or token.startswith("replace-"):
+        raise SystemExit("Задайте уникальный server_token длиной не менее 24 символов в config.json")
     APP_ALIASES.update(cfg.get("app_aliases", {}))
     say(f"=== Запуск сервера Марка (PID {__import__('os').getpid()}) ===")
-    ensure_server(cfg)
-    LEARN_ALLOWED = {item["function"]["name"] for item in phone_tools()}
-    router_learn.configure(cfg, LEARN_ALLOWED, say)
-    brain = Brain(cfg)
-    speaker = Speaker(cfg)
-    transcriber = Transcriber(cfg)
-    host = cfg.get("server_host", "0.0.0.0")
-    port = int(cfg.get("server_port", 8765))
-    say(f"Сервер слушает ws://{host}:{port}/?token=...")
-    asyncio.run(serve_forever(host, port))
+    from mark_daemon import ensure_server
+    model_child = ensure_server(cfg)
+    try:
+        brain = Brain(cfg)
+        speaker = Speaker(cfg)
+        transcriber = Transcriber(cfg)
+        port = int(cfg.get("server_port", 8765))
+        say(f"Сервер слушает ws://{host}:{port}/")
+        asyncio.run(serve_forever(host, port))
+    finally:
+        if model_child is not None and model_child.poll() is None:
+            model_child.terminate()
 
 
 if __name__ == "__main__":

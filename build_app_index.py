@@ -3,10 +3,13 @@
 import json
 import os
 import re
+import tempfile
 import winreg
 from pathlib import Path
 
 import win32com.client
+
+from desktop_apps import BUILTINS, config
 
 ROOT = Path(__file__).resolve().parent
 SKIP = re.compile(r"удал|uninstall|help|readme|support|документац|инструкц|installer|setup", re.I)
@@ -48,36 +51,35 @@ def main() -> None:
             key = winreg.OpenKey(hive, subkey)
         except OSError:
             continue
-        count = winreg.QueryInfoKey(key)[0]
-        for index in range(count):
-            try:
-                name = winreg.EnumKey(key, index)
-                with winreg.OpenKey(key, name) as item:
-                    target, _ = winreg.QueryValueEx(item, "")
-                if target and not SKIP.search(name):
-                    entries.setdefault(
-                        name.lower().replace(".exe", ""),
-                        {"name": name.replace(".exe", ""), "target": target.strip('"'), "args": ""},
-                    )
-            except Exception:
-                continue
+        with key:
+            count = winreg.QueryInfoKey(key)[0]
+            for index in range(count):
+                try:
+                    name = winreg.EnumKey(key, index)
+                    with winreg.OpenKey(key, name) as item:
+                        target, _ = winreg.QueryValueEx(item, "")
+                    if target and not SKIP.search(name):
+                        entries.setdefault(
+                            name.lower().replace(".exe", ""),
+                            {"name": name.replace(".exe", ""), "target": target.strip('"'), "args": ""},
+                        )
+                except Exception:
+                    continue
 
-    special = {
-        "настройки": {"name": "Настройки", "target": "ms-settings:", "args": ""},
-        "параметры": {"name": "Параметры", "target": "ms-settings:", "args": ""},
-        "settings": {"name": "Settings", "target": "ms-settings:", "args": ""},
-        "панель управления": {"name": "Панель управления", "target": "control.exe", "args": ""},
-        "диспетчер задач": {"name": "Диспетчер задач", "target": "taskmgr.exe", "args": ""},
-        "проводник": {"name": "Проводник", "target": "explorer.exe", "args": ""},
-        "блокнот": {"name": "Блокнот", "target": "notepad.exe", "args": ""},
-        "калькулятор": {"name": "Калькулятор", "target": "calc.exe", "args": ""},
-    }
-    for key, value in special.items():
-        entries.setdefault(key, value)
+    for name, target in BUILTINS.items():
+        entries.setdefault(name, {"name": name.capitalize(), "target": target, "args": ""})
 
     data = [entries[key] for key in sorted(entries)]
-    out = ROOT / "app_index.json"
-    out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    out = ROOT / config().get("app_index", "app_index.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # A running daemon must never see a partially written index.
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(out)
+    finally:
+        temp.unlink(missing_ok=True)
     print(f"Сохранено приложений: {len(data)} -> {out}")
 
 
