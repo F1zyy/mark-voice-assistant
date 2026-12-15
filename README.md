@@ -330,3 +330,17 @@ Piper, русский голос Дмитрий (звук)
 - `learning_min_hits`, `learning_max_rules`, `learning_ttl_days` — порог попаданий, лимит правил и срок жизни.
 
 Откат: удалить `router_rules.json` или поставить `learning_enabled: false`. Небезопасные предложения Qwen (не из списка phone_* инструментов) игнорируются. Если выученный инструмент перестал работать (например, приложение удалили), правило автоматически удаляется.
+
+
+## Документация для разработчика / нового агента
+
+Полный комплект — в папке `docs\`:
+
+- `docs\HANDOFF.md` — текущее состояние, что не лежит в git, ограничения;
+- `docs\ARCHITECTURE.md` — архитектура и поток запроса;
+- `docs\SETUP.md` — установка и сборка Android-приложения;
+- `docs\CONFIGURATION.md` — конфигурация и ротация токена;
+- `docs\ROUTING_AND_LEARNING.md` — FAST/EMB/Qwen/LEARNED и follow-up;
+- `docs\REMOTE_ACCESS.md` — Tailscale, файрвол, второй телефон, пакет в `share\`;
+- `docs\TROUBLESHOOTING.md` — типовые поломки;
+- `docs\MAINTENANCE.md` — пересборка, git, публикация на GitHub.
